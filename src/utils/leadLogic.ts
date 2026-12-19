@@ -593,6 +593,16 @@ export function extractLinkButtonsFromText(text: string): {
   };
 }
 
+function normalizeLineForDedupe(line: string): string {
+  return line
+    .replace(/[*_~`]+/g, '')
+    .replace(/^[•\-–—👉\s]+/, '')
+    .replace(/[:\s]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 export function buildThirdMessageWithLinkButtons(
   template: string,
   buttons: ReadonlyArray<WhatsAppLinkButton>
@@ -604,12 +614,23 @@ export function buildThirdMessageWithLinkButtons(
   }
 
   const buttonUrlNeedles = safeButtons.map((btn) => btn.url.replace(/\/$/, '').toLowerCase());
+  const buttonLabelSet = new Set(
+    safeButtons.map((btn) => normalizeLineForDedupe(btn.label)).filter(Boolean)
+  );
+
   const cleanedLines = base
     .replace(/\r\n/g, '\n')
     .split('\n')
     .filter((line) => {
       const lower = line.toLowerCase();
-      return !buttonUrlNeedles.some((needle) => needle && lower.includes(needle));
+      if (buttonUrlNeedles.some((needle) => needle && lower.includes(needle))) {
+        return false;
+      }
+      const normLine = normalizeLineForDedupe(line);
+      if (normLine && buttonLabelSet.has(normLine)) {
+        return false;
+      }
+      return true;
     });
   const cleanedBase = cleanedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 

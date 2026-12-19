@@ -87,6 +87,16 @@ test('WhatsApp link buttons validate URLs safely, extract from text, and avoid d
     ),
     true
   );
+
+  // Idempotency regression: calling twice (e.g. test-message enqueue + worker send) must never double-print titles
+  const once = buildThirdMessageWithLinkButtons(
+    'Click Below to find:',
+    DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS
+  );
+  const twice = buildThirdMessageWithLinkButtons(once, DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS);
+  assert.equal(twice, once);
+  assert.equal((twice.match(/ESL Catalog/g) || []).length, 1);
+  assert.equal((twice.match(/Commercial Kitchen Catalog/g) || []).length, 2); // 1 inside first title + 1 standalone title
 });
 
 test('PRODUCT_OPTIONS includes all 4 current equipment options without Degree-In Equipment', () => {
