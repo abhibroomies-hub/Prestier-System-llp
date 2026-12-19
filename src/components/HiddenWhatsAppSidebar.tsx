@@ -3,14 +3,17 @@ import {
   Check,
   Copy,
   Download,
+  ExternalLink,
   FileSpreadsheet,
   FileText,
   Film,
   ImagePlus,
+  Link2,
   Loader2,
   MessageCircle,
   Paperclip,
   Pencil,
+  Plus,
   RefreshCw,
   RotateCcw,
   RotateCw,
@@ -21,11 +24,16 @@ import {
   X,
 } from 'lucide-react';
 import {
+  buildThirdMessageWithLinkButtons,
   DEFAULT_PRESTAIR_SECOND_WHATSAPP_REPLY,
+  DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS,
   DEFAULT_PRESTAIR_THIRD_WHATSAPP_REPLY,
   DEFAULT_PRESTAIR_WHATSAPP_REPLY,
+  MAX_WHATSAPP_LINK_BUTTONS,
+  normalizeSafeHttpUrl,
   PRESTAIR_REPLY_IMAGES,
   PRESTAIR_SECOND_REPLY_IMAGES,
+  type WhatsAppLinkButton,
 } from '../utils/leadLogic';
 
 type SlotNumber = 1 | 2 | 3;
@@ -67,6 +75,14 @@ interface WhatsAppStatusPayload {
   connectedNumber: string | null;
   cloudWorkerConnected?: boolean;
   cloudConnectedNumber?: string | null;
+  isProductionServer?: boolean;
+  cloudVault?: {
+    synced: boolean;
+    updatedAt: number;
+    connectedNumber: string | null;
+    fileCount: number;
+    lastError: string | null;
+  };
   lastError: string | null;
   settings: {
     autoReplyEnabled: boolean;
@@ -76,6 +92,7 @@ interface WhatsAppStatusPayload {
     secondMessageTemplate?: string;
     thirdMessageEnabled?: boolean;
     thirdMessageTemplate?: string;
+    thirdLinkButtons?: WhatsAppLinkButton[];
     adminNotifyPhone: string;
   };
   replyImage?: ReplyImageSlotPayload;
@@ -1038,6 +1055,12 @@ export const HiddenWhatsAppSidebar: React.FC<HiddenWhatsAppSidebarProps> = ({
   const [thirdMessageTemplate, setThirdMessageTemplate] = useState(
     DEFAULT_PRESTAIR_THIRD_WHATSAPP_REPLY
   );
+  const [thirdLinkButtons, setThirdLinkButtons] = useState<WhatsAppLinkButton[]>([
+    ...DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS,
+  ]);
+  const [newLinkLabel, setNewLinkLabel] = useState('');
+  const [newLinkUrl, setNewLinkUrl] = useState('');
+  const [linkInputError, setLinkInputError] = useState<string | null>(null);
   const [adminNotifyPhone, setAdminNotifyPhone] = useState('');
   const [showUnlinkConfirm, setShowUnlinkConfirm] = useState(false);
   const [isEditingSettings, setIsEditingSettings] = useState(false);
@@ -1107,6 +1130,9 @@ export const HiddenWhatsAppSidebar: React.FC<HiddenWhatsAppSidebarProps> = ({
         setThirdMessageTemplate(
           data.settings.thirdMessageTemplate || DEFAULT_PRESTAIR_THIRD_WHATSAPP_REPLY
         );
+        if (Array.isArray(data.settings.thirdLinkButtons)) {
+          setThirdLinkButtons(data.settings.thirdLinkButtons.slice(0, MAX_WHATSAPP_LINK_BUTTONS));
+        }
         setAdminNotifyPhone(data.settings.adminNotifyPhone || '');
       }
       applySlotMediaMap(data.slotMedia, data);
@@ -1236,6 +1262,7 @@ export const HiddenWhatsAppSidebar: React.FC<HiddenWhatsAppSidebarProps> = ({
           secondMessageTemplate,
           thirdMessageEnabled,
           thirdMessageTemplate,
+          thirdLinkButtons,
           adminNotifyPhone,
         }),
       });
@@ -1276,6 +1303,7 @@ export const HiddenWhatsAppSidebar: React.FC<HiddenWhatsAppSidebarProps> = ({
           secondText: secondMessageTemplate,
           sendThird: thirdMessageEnabled,
           thirdText: thirdMessageTemplate,
+          thirdLinkButtons,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -1343,6 +1371,38 @@ export const HiddenWhatsAppSidebar: React.FC<HiddenWhatsAppSidebarProps> = ({
           <p className="text-xs text-slate-600 leading-relaxed">
             Encrypted Cloud Session Backup keeps your WhatsApp linked across every GitHub push, Railway container redeploy, and restart—with single-leader protection so servers never log each other out.
           </p>
+
+          {(waStatus?.cloudVault?.synced || waStatus?.cloudVault?.lastError || (isLocalConnected && !waStatus?.isProductionServer && !waStatus?.cloudWorkerConnected)) && (
+            <div className="space-y-1.5 text-xs">
+              {waStatus?.cloudVault?.synced && (
+                <p className="text-emerald-800 bg-emerald-50/80 border border-emerald-200 rounded-lg px-3 py-2">
+                  Cloud backup saved
+                  {waStatus.cloudVault.connectedNumber
+                    ? ` · ${waStatus.cloudVault.connectedNumber}`
+                    : ''}
+                  {waStatus.cloudVault.updatedAt > 0
+                    ? ` · ${new Date(waStatus.cloudVault.updatedAt).toLocaleString('en-IN', {
+                        timeZone: 'Asia/Kolkata',
+                        day: '2-digit',
+                        month: 'short',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })} IST`
+                    : ''}
+                </p>
+              )}
+              {waStatus?.cloudVault?.lastError && (
+                <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  {waStatus.cloudVault.lastError}
+                </p>
+              )}
+              {isLocalConnected && !waStatus?.isProductionServer && !waStatus?.cloudWorkerConnected && (
+                <p className="text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                  Running on Preview server. Push GitHub Sync to Railway once so this session stays online 24×7 even when your PC is turned off.
+                </p>
+              )}
+            </div>
+          )}
 
           {waStatus?.lastError && (
             <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
@@ -1809,7 +1869,7 @@ export const HiddenWhatsAppSidebar: React.FC<HiddenWhatsAppSidebarProps> = ({
               </div>
               <textarea
                 id="wa-template-input-3"
-                rows={5}
+                rows={4}
                 value={thirdMessageTemplate}
                 onChange={(e) => {
                   setIsEditingSettings(true);
@@ -1817,6 +1877,197 @@ export const HiddenWhatsAppSidebar: React.FC<HiddenWhatsAppSidebarProps> = ({
                 }}
                 className="w-full rounded-lg border border-slate-300 bg-white p-3 text-base sm:text-xs text-slate-900 leading-relaxed focus:outline-none focus:border-sky-600"
               />
+            </div>
+
+            {/* Structured Clickable Catalog Links for Message 3 */}
+            <div className="pt-3 border-t border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Link2 className="h-3.5 w-3.5 text-sky-700 shrink-0" />
+                  <h5 className="text-xs font-bold text-slate-900">
+                    3 Bold Catalog Links ({thirdLinkButtons.length}/{MAX_WHATSAPP_LINK_BUTTONS})
+                  </h5>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsEditingSettings(true);
+                    setThirdLinkButtons([...DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS]);
+                    setLinkInputError(null);
+                  }}
+                  className="text-xs font-medium text-sky-700 hover:text-sky-800 cursor-pointer whitespace-nowrap"
+                >
+                  Restore 3 Links
+                </button>
+              </div>
+
+              {thirdLinkButtons.length > 0 && (
+                <div className="space-y-2">
+                  {thirdLinkButtons.map((btn, idx) => (
+                    <div
+                      key={btn.id}
+                      className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5"
+                    >
+                      <span className="font-mono text-xs text-slate-500 tabular-nums shrink-0">
+                        0{idx + 1}.
+                      </span>
+                      <input
+                        type="text"
+                        aria-label={`Link button ${idx + 1} label`}
+                        value={btn.label}
+                        maxLength={80}
+                        onChange={(e) => {
+                          setIsEditingSettings(true);
+                          const val = e.target.value;
+                          setThirdLinkButtons((prev) =>
+                            prev.map((item) =>
+                              item.id === btn.id ? { ...item, label: val } : item
+                            )
+                          );
+                        }}
+                        placeholder="Catalog / Button Name"
+                        className="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-base sm:text-xs font-medium text-slate-900 focus:outline-none focus:border-sky-600"
+                      />
+                      <input
+                        type="url"
+                        aria-label={`Link button ${idx + 1} URL`}
+                        value={btn.url}
+                        maxLength={500}
+                        onChange={(e) => {
+                          setIsEditingSettings(true);
+                          const val = e.target.value;
+                          setThirdLinkButtons((prev) =>
+                            prev.map((item) =>
+                              item.id === btn.id ? { ...item, url: val } : item
+                            )
+                          );
+                        }}
+                        placeholder="https://..."
+                        className="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-base sm:text-xs text-slate-700 focus:outline-none focus:border-sky-600"
+                      />
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {normalizeSafeHttpUrl(btn.url) && (
+                          <a
+                            href={normalizeSafeHttpUrl(btn.url)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="Open link in new tab"
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-sky-700 transition-colors"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={`Remove ${btn.label || 'link'}`}
+                          onClick={() => {
+                            setIsEditingSettings(true);
+                            setThirdLinkButtons((prev) =>
+                              prev.filter((item) => item.id !== btn.id)
+                            );
+                          }}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-300 bg-white hover:bg-rose-50 hover:border-rose-200 text-slate-500 hover:text-rose-600 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Add New Link Row (Max 3 Catalog Links) */}
+              {thirdLinkButtons.length < MAX_WHATSAPP_LINK_BUTTONS && (
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="text"
+                    value={newLinkLabel}
+                    maxLength={80}
+                    onChange={(e) => {
+                      setNewLinkLabel(e.target.value);
+                      setLinkInputError(null);
+                    }}
+                    placeholder="Button name (e.g. ESL Catalog)"
+                    className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-sky-600"
+                  />
+                  <input
+                    type="url"
+                    value={newLinkUrl}
+                    maxLength={500}
+                    onChange={(e) => {
+                      setNewLinkUrl(e.target.value);
+                      setLinkInputError(null);
+                    }}
+                    placeholder="https://heyzine.com/..."
+                    className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-sky-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cleanLabel = newLinkLabel.trim().slice(0, 80);
+                      const validUrl = normalizeSafeHttpUrl(newLinkUrl);
+                      if (!cleanLabel) {
+                        setLinkInputError('Please enter a button name.');
+                        return;
+                      }
+                      if (!validUrl) {
+                        setLinkInputError('Please enter a valid https:// or http:// link.');
+                        return;
+                      }
+                      if (
+                        thirdLinkButtons.some(
+                          (b) => b.url.toLowerCase() === validUrl.toLowerCase()
+                        )
+                      ) {
+                        setLinkInputError('This link is already added.');
+                        return;
+                      }
+                      setIsEditingSettings(true);
+                      setThirdLinkButtons((prev) => [
+                        ...prev,
+                        {
+                          id: `lnk_${Date.now().toString(36)}`,
+                          label: cleanLabel,
+                          url: validUrl,
+                        },
+                      ]);
+                      setNewLinkLabel('');
+                      setNewLinkUrl('');
+                      setLinkInputError(null);
+                    }}
+                    className="min-h-9 inline-flex items-center justify-center gap-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold px-3 py-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add Link</span>
+                  </button>
+                </div>
+              )}
+
+              {linkInputError && (
+                <p className="text-xs text-rose-700 font-medium">{linkInputError}</p>
+              )}
+
+              {/* Live WhatsApp Send Preview */}
+              {(thirdMessageTemplate.trim() || thirdLinkButtons.length > 0) && (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50/50 p-3 space-y-1.5">
+                  <p className="text-xs font-semibold text-emerald-900">
+                    Live Message 3 Preview (Click Save Settings to Apply)
+                  </p>
+                  <div className="text-xs text-slate-800 whitespace-pre-wrap break-words leading-relaxed">
+                    {buildThirdMessageWithLinkButtons(thirdMessageTemplate, thirdLinkButtons)
+                      .split(/(\*[^*\n]+\*)/g)
+                      .map((part, idx) =>
+                        part.startsWith('*') && part.endsWith('*') && part.length > 2 ? (
+                          <strong key={idx} className="font-bold text-slate-950">
+                            {part.slice(1, -1)}
+                          </strong>
+                        ) : (
+                          <React.Fragment key={idx}>{part}</React.Fragment>
+                        )
+                      )}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 

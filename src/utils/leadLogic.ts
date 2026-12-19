@@ -43,22 +43,41 @@ export const DEFAULT_PRESTAIR_SECOND_WHATSAPP_REPLY = [
   '',
   '• *Display Cabinet* — Refrigerated & dry bakery showcases',
   '• *Electronic Shelf Label* — Smart wireless digital retail pricing',
-  '• *Degree-In Equipment* — Precision temperature-controlled commercial units',
+  '• *Commercial Induction Equipment* — High-efficiency induction cooktops & ranges',
+  '• *Commercial Kitchen Equipment* — Heavy-duty stainless steel kitchen solutions',
   '',
   'Share your store layout or equipment requirements here on WhatsApp and our team will assist you right away.',
   '',
   'Team Prestair',
 ].join('\n');
 
-export const DEFAULT_PRESTAIR_THIRD_WHATSAPP_REPLY = [
-  '📄 *Prestair System LLP — Product Catalogue & Showcase*',
-  '',
-  'Please find our product details & equipment showcase attached for your reference.',
-  '',
-  'Reply here on WhatsApp with your required size, temperature range, or store city for a customized quotation.',
-  '',
-  'Team Prestair',
-].join('\n');
+export interface WhatsAppLinkButton {
+  id: string;
+  label: string;
+  url: string;
+}
+
+export const MAX_WHATSAPP_LINK_BUTTONS = 3;
+
+export const DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS: ReadonlyArray<WhatsAppLinkButton> = [
+  {
+    id: 'cat_display_kitchen',
+    label: 'Display Cabinet & Commercial Kitchen Catalog',
+    url: 'https://heyzine.com/flip-book/13d1696e2f.html',
+  },
+  {
+    id: 'cat_commercial_kitchen',
+    label: 'Commercial Kitchen Catalog',
+    url: 'https://heyzine.com/flip-book/495707829e.html',
+  },
+  {
+    id: 'cat_esl',
+    label: 'ESL Catalog',
+    url: 'https://heyzine.com/flip-book/9854b95935.html',
+  },
+];
+
+export const DEFAULT_PRESTAIR_THIRD_WHATSAPP_REPLY = 'Click Below to find:';
 
 export const PRESTAIR_REPLY_IMAGES = [
   '/assets/aistudio/image_667a0296.png',
@@ -73,7 +92,7 @@ export const PRODUCT_OPTIONS: ReadonlyArray<{
   label: string;
   shortLabel: string;
   description: string;
-  accentKey: 'sky' | 'emerald' | 'amber';
+  accentKey: 'sky' | 'emerald' | 'amber' | 'slate';
 }> = [
   {
     value: 'Display Cabinet',
@@ -90,19 +109,30 @@ export const PRODUCT_OPTIONS: ReadonlyArray<{
     accentKey: 'emerald',
   },
   {
-    value: 'Degree-In Equipment',
-    label: 'Degree-In Equipment',
-    shortLabel: 'Degree-In Equipment',
-    description: 'Temperature-controlled stainless steel processing & bakery equipment',
+    value: 'Commercial Induction Equipment',
+    label: 'Commercial Induction Equipment',
+    shortLabel: 'Commercial Induction Equipment',
+    description: 'High-efficiency commercial induction cooktops, woks & stock-pot ranges',
     accentKey: 'amber',
+  },
+  {
+    value: 'Commercial Kitchen Equipment',
+    label: 'Commercial Kitchen Equipment',
+    shortLabel: 'Commercial Kitchen Equipment',
+    description: 'Heavy-duty stainless steel cooking, prep & food service kitchen systems',
+    accentKey: 'slate',
   },
 ];
 
 export const VALID_PRODUCT_INTERESTS = new Set<string>([
   'Display Cabinet',
   'Electronic Shelf Label',
-  'Degree-In Equipment',
+  'Commercial Induction Equipment',
+  'Commercial Kitchen Equipment',
 ]);
+
+// Preserve previously saved legacy option only when reading historical lead records
+const LEGACY_PRODUCT_INTERESTS = new Set<string>(['Degree-In Equipment']);
 
 export const LEAD_FIELD_LIMITS = {
   leadId: 128,
@@ -122,13 +152,15 @@ export function sanitizeField(value: unknown, maxLength: number): string {
   return value.replace(/\r\n/g, ' ').replace(/\n/g, ' ').trim().slice(0, maxLength);
 }
 
-export function normalizeProductInterests(raw: unknown): string[] {
+export function normalizeProductInterests(raw: unknown, allowLegacy = false): string[] {
+  const isAllowed = (val: string) =>
+    VALID_PRODUCT_INTERESTS.has(val) || (allowLegacy && LEGACY_PRODUCT_INTERESTS.has(val));
   if (Array.isArray(raw)) {
     const unique = new Set<string>();
     for (const item of raw) {
       if (typeof item === 'string') {
         const trimmed = item.trim();
-        if (VALID_PRODUCT_INTERESTS.has(trimmed)) {
+        if (isAllowed(trimmed)) {
           unique.add(trimmed);
         }
       }
@@ -139,7 +171,7 @@ export function normalizeProductInterests(raw: unknown): string[] {
     const unique = new Set<string>();
     for (const part of raw.split(',')) {
       const trimmed = part.trim();
-      if (VALID_PRODUCT_INTERESTS.has(trimmed)) {
+      if (isAllowed(trimmed)) {
         unique.add(trimmed);
       }
     }
@@ -180,7 +212,7 @@ export function normalizeLeadRecord(raw: unknown): LeadRecord {
     city: sanitized.city,
     emailAddress: sanitized.emailAddress,
     outletsCount: sanitized.outletsCount,
-    productInterest: sanitized.productInterest,
+    productInterest: normalizeProductInterests(obj.productInterest, true),
     status: obj.status === 'confirmed' ? 'confirmed' : 'partial',
     whatsappSent: Boolean(obj.whatsappSent),
     sheetSynced: Boolean(obj.sheetSynced),
@@ -481,6 +513,113 @@ export function buildWhatsAppConfirmationMessage(
     .replace(/\{\{emailAddress\}\}/g, lead.emailAddress || '-')
     .replace(/\{\{outletsCount\}\}/g, lead.outletsCount || '-')
     .replace(/\{\{productInterest\}\}/g, interestsStr);
+}
+
+export function normalizeSafeHttpUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim().slice(0, 500);
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return '';
+    }
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+export function sanitizeWhatsAppLinkButtons(raw: unknown): WhatsAppLinkButton[] {
+  if (!Array.isArray(raw)) return [];
+  const out: WhatsAppLinkButton[] = [];
+  const seenUrls = new Set<string>();
+  for (let i = 0; i < raw.length && out.length < MAX_WHATSAPP_LINK_BUTTONS; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const label = sanitizeField(obj.label, 80).replace(/\*+/g, '').replace(/\s+/g, ' ').trim();
+    const url = normalizeSafeHttpUrl(obj.url);
+    if (!label || !url) continue;
+    if (seenUrls.has(url)) continue;
+    seenUrls.add(url);
+    const rawId = typeof obj.id === 'string' ? obj.id.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48) : '';
+    out.push({
+      id: rawId || `lnk_${i + 1}_${url.length}`,
+      label,
+      url,
+    });
+  }
+  return out;
+}
+
+export function extractLinkButtonsFromText(text: string): {
+  remainingText: string;
+  buttons: WhatsAppLinkButton[];
+} {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+  const keptLines: string[] = [];
+  const extracted: WhatsAppLinkButton[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const match = line.match(/https?:\/\/[^\s<>'"]+/i);
+    if (!match) {
+      keptLines.push(line);
+      continue;
+    }
+    const rawUrl = match[0].replace(/[),.;]+$/, '');
+    const validUrl = normalizeSafeHttpUrl(rawUrl);
+    if (!validUrl) {
+      keptLines.push(line);
+      continue;
+    }
+    const rawLabel = line
+      .replace(match[0], '')
+      .replace(/[—–\-:|👉•*]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    extracted.push({
+      id: `imp_${Date.now().toString(36)}_${i}`,
+      label: rawLabel || `Open Link ${extracted.length + 1}`,
+      url: validUrl,
+    });
+  }
+
+  return {
+    remainingText: keptLines.join('\n').replace(/\n{3,}/g, '\n\n').trim(),
+    buttons: sanitizeWhatsAppLinkButtons(extracted),
+  };
+}
+
+export function buildThirdMessageWithLinkButtons(
+  template: string,
+  buttons: ReadonlyArray<WhatsAppLinkButton>
+): string {
+  const base = String(template || '').trim();
+  const safeButtons = sanitizeWhatsAppLinkButtons(buttons);
+  if (safeButtons.length === 0) {
+    return base;
+  }
+
+  const buttonUrlNeedles = safeButtons.map((btn) => btn.url.replace(/\/$/, '').toLowerCase());
+  const cleanedLines = base
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((line) => {
+      const lower = line.toLowerCase();
+      return !buttonUrlNeedles.some((needle) => needle && lower.includes(needle));
+    });
+  const cleanedBase = cleanedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+
+  const formattedBlocks = safeButtons.map(
+    (btn) => `*${btn.label.replace(/\*+/g, '').trim()}*\n${btn.url}`
+  );
+  if (!cleanedBase) {
+    return formattedBlocks.join('\n\n\n');
+  }
+  return `${cleanedBase}\n\n${formattedBlocks.join('\n\n\n')}`;
 }
 
 export function buildWhatsAppDirectUrl(phone: string, message: string): string {

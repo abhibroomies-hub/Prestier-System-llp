@@ -535,7 +535,7 @@ export const LeadCaptureForm: React.FC<LeadCaptureFormProps> = ({
                             Prestair System LLP
                           </p>
                           <p className="text-xs text-slate-300 max-w-xs">
-                            Display Cabinets · Electronic Shelf Labels · Degree-In Equipment
+                            Display Cabinets · Electronic Shelf Labels · Commercial Induction &amp; Kitchen Equipment
                           </p>
                         </div>
                       )}

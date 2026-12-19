@@ -2,18 +2,111 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildThirdMessageWithLinkButtons,
   buildWhatsAppConfirmationMessage,
   buildWhatsAppDirectUrl,
   computeLeadMetrics,
+  DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS,
+  extractLinkButtonsFromText,
   formatLeadForSheetRow,
   formatReadableTimestamp,
   hasAnyLeadContent,
   leadsToCsv,
+  normalizeLeadRecord,
   normalizePhoneForWhatsApp,
+  normalizeSafeHttpUrl,
+  PRODUCT_OPTIONS,
   sanitizeLeadInput,
+  sanitizeWhatsAppLinkButtons,
   validateLeadForSubmit,
   type LeadRecord,
 } from './leadLogic.ts';
+
+test('WhatsApp link buttons validate URLs safely, extract from text, and avoid duplicates', () => {
+  assert.equal(normalizeSafeHttpUrl('javascript:alert(1)'), '');
+  assert.equal(normalizeSafeHttpUrl('data:text/html,hi'), '');
+  assert.equal(
+    normalizeSafeHttpUrl(' https://heyzine.com/flip-book/13d1696e2f.html '),
+    'https://heyzine.com/flip-book/13d1696e2f.html'
+  );
+
+  const sanitized = sanitizeWhatsAppLinkButtons([
+    { id: '1', label: 'Bad', url: 'javascript:evil()' },
+    { id: '2', label: 'ESL Catalog', url: 'https://heyzine.com/flip-book/9854b95935.html' },
+    { id: '3', label: 'Duplicate ESL', url: 'https://heyzine.com/flip-book/9854b95935.html' },
+  ]);
+  assert.equal(sanitized.length, 1);
+  assert.equal(sanitized[0].label, 'ESL Catalog');
+
+  const extracted = extractLinkButtonsFromText(
+    [
+      'Click Below to find:',
+      '',
+      'Display Cabinet & Commercial Kitchen Catalog   https://heyzine.com/flip-book/13d1696e2f.html',
+      'Commercial Kitchen Catalog https://heyzine.com/flip-book/495707829e.html',
+      'ESL Catalog https://heyzine.com/flip-book/9854b95935.html',
+    ].join('\n')
+  );
+  assert.equal(extracted.remainingText, 'Click Below to find:');
+  assert.equal(extracted.buttons.length, 3);
+  assert.equal(extracted.buttons[2].label, 'ESL Catalog');
+
+  const formatted = buildThirdMessageWithLinkButtons(
+    'Click Below to find:',
+    DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS
+  );
+  assert.ok(formatted.includes('*ESL Catalog*\nhttps://heyzine.com/flip-book/9854b95935.html'));
+
+  const deduped = buildThirdMessageWithLinkButtons(
+    [
+      'Click Below to find:',
+      'Display Cabinet & Commercial Kitchen Catalog    https://heyzine.com/flip-book/13d1696e2f.html',
+      'Commercial Kitchen Catalog https://heyzine.com/flip-book/495707829e.html',
+      'ESL Catalog https://heyzine.com/flip-book/9854b95935.html',
+    ].join('\n'),
+    DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS
+  );
+  const firstMatches = deduped.match(/13d1696e2f\.html/g) || [];
+  assert.equal(firstMatches.length, 1);
+  assert.ok(deduped.includes('*Display Cabinet & Commercial Kitchen Catalog*\nhttps://heyzine.com/flip-book/13d1696e2f.html'));
+  assert.ok(deduped.includes('*Commercial Kitchen Catalog*\nhttps://heyzine.com/flip-book/495707829e.html'));
+  assert.ok(deduped.includes('*ESL Catalog*\nhttps://heyzine.com/flip-book/9854b95935.html'));
+  assert.ok(deduped.includes('\n\n\n*Commercial Kitchen Catalog*'));
+
+  const capped = sanitizeWhatsAppLinkButtons([
+    { id: '1', label: '**Catalog One**', url: 'https://example.com/1' },
+    { id: '2', label: 'Catalog Two', url: 'https://example.com/2' },
+    { id: '3', label: 'Catalog Three', url: 'https://example.com/3' },
+    { id: '4', label: 'Catalog Four', url: 'https://example.com/4' },
+  ]);
+  assert.equal(capped.length, 3);
+  assert.equal(capped[0].label, 'Catalog One');
+  assert.equal(
+    buildThirdMessageWithLinkButtons('', DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS).startsWith(
+      '*Display Cabinet & Commercial Kitchen Catalog*'
+    ),
+    true
+  );
+});
+
+test('PRODUCT_OPTIONS includes all 4 current equipment options without Degree-In Equipment', () => {
+  assert.deepEqual(
+    PRODUCT_OPTIONS.map((opt) => opt.value),
+    [
+      'Display Cabinet',
+      'Electronic Shelf Label',
+      'Commercial Induction Equipment',
+      'Commercial Kitchen Equipment',
+    ]
+  );
+  const legacyRecord = normalizeLeadRecord({
+    leadId: 'lead_legacy_1',
+    phone: '+91 9876543210',
+    productInterest: ['Degree-In Equipment'],
+    status: 'confirmed',
+  });
+  assert.deepEqual(legacyRecord.productInterest, ['Degree-In Equipment']);
+});
 
 test('sanitizeLeadInput trims strings and filters unknown product interests', () => {
   const res = sanitizeLeadInput({
@@ -24,10 +117,22 @@ test('sanitizeLeadInput trims strings and filters unknown product interests', ()
     city: 'Mumbai',
     emailAddress: 'rajesh@royalbakery.in',
     outletsCount: '5',
-    productInterest: ['Display Cabinet', 'Unknown Product', 'Electronic Shelf Label'],
+    productInterest: [
+      'Display Cabinet',
+      'Unknown Product',
+      'Degree-In Equipment',
+      'Electronic Shelf Label',
+      'Commercial Induction Equipment',
+      'Commercial Kitchen Equipment',
+    ],
   });
   assert.equal(res.name, 'Rajesh Sharma');
-  assert.deepEqual(res.productInterest, ['Display Cabinet', 'Electronic Shelf Label']);
+  assert.deepEqual(res.productInterest, [
+    'Display Cabinet',
+    'Electronic Shelf Label',
+    'Commercial Induction Equipment',
+    'Commercial Kitchen Equipment',
+  ]);
 });
 
 test('hasAnyLeadContent detects partial keystroke drafts', () => {

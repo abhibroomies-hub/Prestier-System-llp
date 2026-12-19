@@ -24,8 +24,10 @@ import makeWASocket, {
 import pino from 'pino';
 import QRCode from 'qrcode';
 import {
+  buildThirdMessageWithLinkButtons,
   buildWhatsAppConfirmationMessage,
   DEFAULT_PRESTAIR_SECOND_WHATSAPP_REPLY,
+  DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS,
   DEFAULT_PRESTAIR_THIRD_WHATSAPP_REPLY,
   DEFAULT_PRESTAIR_WHATSAPP_REPLY,
   formatLeadForSheetRow,
@@ -38,8 +40,10 @@ import {
   PRESTAIR_SECOND_REPLY_IMAGES,
   sanitizeField,
   sanitizeLeadInput,
+  sanitizeWhatsAppLinkButtons,
   type LeadRecord,
   type LeadStatus,
+  type WhatsAppLinkButton,
 } from './src/utils/leadLogic.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -280,6 +284,7 @@ interface WhatsAppSettings {
   secondMessageTemplate: string;
   thirdMessageEnabled: boolean;
   thirdMessageTemplate: string;
+  thirdLinkButtons: WhatsAppLinkButton[];
   adminNotifyPhone: string;
   updatedAt: number;
 }
@@ -307,6 +312,9 @@ let waSettings: WhatsAppSettings = (() => {
       typeof raw.thirdMessageTemplate === 'string' && raw.thirdMessageTemplate.trim()
         ? raw.thirdMessageTemplate.slice(0, 4000)
         : DEFAULT_PRESTAIR_THIRD_WHATSAPP_REPLY,
+    thirdLinkButtons: Array.isArray(raw.thirdLinkButtons)
+      ? sanitizeWhatsAppLinkButtons(raw.thirdLinkButtons)
+      : [...DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS],
     adminNotifyPhone:
       typeof raw.adminNotifyPhone === 'string'
         ? sanitizeField(raw.adminNotifyPhone, 32)
@@ -2310,6 +2318,9 @@ function initServerRealtimeDbSync(): void {
               typeof val.thirdMessageTemplate === 'string' && val.thirdMessageTemplate.trim()
                 ? val.thirdMessageTemplate.slice(0, 4000)
                 : DEFAULT_PRESTAIR_THIRD_WHATSAPP_REPLY,
+            thirdLinkButtons: Array.isArray(val.thirdLinkButtons)
+              ? sanitizeWhatsAppLinkButtons(val.thirdLinkButtons)
+              : [...DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS],
             adminNotifyPhone:
               typeof val.adminNotifyPhone === 'string'
                 ? sanitizeField(val.adminNotifyPhone, 32)
@@ -2934,6 +2945,9 @@ async function ensureWaMetaHydratedFromRtdb(): Promise<void> {
             typeof val.thirdMessageTemplate === 'string' && val.thirdMessageTemplate.trim()
               ? val.thirdMessageTemplate.slice(0, 4000)
               : DEFAULT_PRESTAIR_THIRD_WHATSAPP_REPLY,
+          thirdLinkButtons: Array.isArray(val.thirdLinkButtons)
+            ? sanitizeWhatsAppLinkButtons(val.thirdLinkButtons)
+            : [...DEFAULT_PRESTAIR_THIRD_LINK_BUTTONS],
           adminNotifyPhone:
             typeof val.adminNotifyPhone === 'string'
               ? sanitizeField(val.adminNotifyPhone, 32)
@@ -3040,16 +3054,39 @@ async function ensureWaMetaHydratedFromRtdb(): Promise<void> {
   }
 }
 
+const WA_LOCAL_VAULT_FILE = path.join(DATA_DIR, 'wa-auth-vault.json');
+const WA_VAULT_CHUNK_SIZE = 180_000;
+
 let connectionReplacedAtMs = 0;
 let localWaVaultSyncedAt = 0;
 let waVaultPushTimer: ReturnType<typeof setTimeout> | null = null;
+let waVaultRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let isPushingWaVault = false;
+let pendingWaVaultPush = false;
+let waVaultDirty = false;
+let waReconnectAttempts = 0;
+
+const waVaultState: {
+  synced: boolean;
+  updatedAt: number;
+  connectedNumber: string | null;
+  fileCount: number;
+  lastError: string | null;
+} = {
+  synced: false,
+  updatedAt: 0,
+  connectedNumber: null,
+  fileCount: 0,
+  lastError: null,
+};
 
 interface WaAuthVaultRtdbRecord {
-  v: 1;
+  v: 1 | 2;
   iv: string;
   tag: string;
-  data: string;
+  data?: string;
+  chunkCount?: number;
+  fileCount?: number;
   connectedNumber: string | null;
   writerId: string;
   updatedAt: number;
@@ -3201,11 +3238,81 @@ function hasSavedWhatsAppCreds(): boolean {
   return hasRegisteredWhatsAppCreds();
 }
 
+function extractCredsMeId(rawJson: string): string {
+  try {
+    const parsed = JSON.parse(rawJson.trim()) as { me?: { id?: string } };
+    return typeof parsed?.me?.id === 'string' ? parsed.me.id.split(':')[0] : '';
+  } catch {
+    return '';
+  }
+}
+
+function getLocalCredsMeId(): string {
+  try {
+    const credsPath = path.join(WHATSAPP_AUTH_DIR, 'creds.json');
+    if (!fs.existsSync(credsPath)) return '';
+    return extractCredsMeId(fs.readFileSync(credsPath, 'utf8'));
+  } catch {
+    return '';
+  }
+}
+
+function clearWaAuthVaultState(): void {
+  localWaVaultSyncedAt = 0;
+  waVaultDirty = false;
+  waVaultState.synced = false;
+  waVaultState.updatedAt = 0;
+  waVaultState.connectedNumber = null;
+  waVaultState.fileCount = 0;
+  waVaultState.lastError = null;
+  try {
+    fs.rmSync(WA_LOCAL_VAULT_FILE, { force: true });
+  } catch {
+    // ignore
+  }
+}
+
+function scheduleWaVaultRetry(delayMs = 5000): void {
+  if (explicitUnlinkRequested || isShuttingDown || waVaultRetryTimer) return;
+  waVaultRetryTimer = setTimeout(() => {
+    waVaultRetryTimer = null;
+    if (!explicitUnlinkRequested && !isShuttingDown && hasRegisteredWhatsAppCreds()) {
+      void pushWaAuthVaultToRtdbImmediate();
+    }
+  }, delayMs);
+  waVaultRetryTimer.unref?.();
+}
+
+async function refreshWaAuthVaultMetaFromRtdb(): Promise<void> {
+  if (!rtdbInstance) return;
+  try {
+    const snap = await get(ref(rtdbInstance, 'meta/waAuthVault'));
+    const vault = snap.val() as Partial<WaAuthVaultRtdbRecord> | null;
+    if (vault && (vault.v === 1 || vault.v === 2) && typeof vault.updatedAt === 'number') {
+      waVaultState.synced = true;
+      waVaultState.updatedAt = Math.max(waVaultState.updatedAt, vault.updatedAt);
+      waVaultState.connectedNumber =
+        typeof vault.connectedNumber === 'string' ? vault.connectedNumber : waVaultState.connectedNumber;
+      waVaultState.fileCount =
+        typeof vault.fileCount === 'number' ? vault.fileCount : waVaultState.fileCount;
+    }
+  } catch {
+    // ignore transient metadata read failure
+  }
+}
+
 async function pushWaAuthVaultToRtdbImmediate(): Promise<void> {
-  if (!rtdbInstance || explicitUnlinkRequested || isPushingWaVault) return;
+  if (explicitUnlinkRequested) return;
   if (!hasRegisteredWhatsAppCreds()) return;
 
+  if (isPushingWaVault) {
+    // Never drop concurrent creds.update / Signal key rotations — flush immediately after active upload
+    pendingWaVaultPush = true;
+    return;
+  }
+
   isPushingWaVault = true;
+  pendingWaVaultPush = false;
   try {
     await ensureAdminAuthHydratedFromRtdb();
     const primaryKey = getCandidateWaVaultKeys()[0];
@@ -3241,34 +3348,93 @@ async function pushWaAuthVaultToRtdbImmediate(): Promise<void> {
       return;
     }
 
+    const fileCount = Object.keys(filesMap).length;
+    const connectedNum =
+      waState.connectedNumber ||
+      (() => {
+        const id = extractCredsMeId(filesMap['creds.json']);
+        return id ? `+${id}` : null;
+      })();
+
     const compressed = zlib.gzipSync(Buffer.from(JSON.stringify({ files: filesMap }), 'utf8'));
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', primaryKey, iv);
     const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
     const authTag = cipher.getAuthTag();
+    const cipherB64 = encrypted.toString('base64');
     const now = Date.now();
 
-    const record: WaAuthVaultRtdbRecord = {
-      v: 1,
+    const localMirrorRecord: WaAuthVaultRtdbRecord = {
+      v: 2,
       iv: iv.toString('base64'),
       tag: authTag.toString('base64'),
-      data: encrypted.toString('base64'),
-      connectedNumber: waState.connectedNumber,
+      data: cipherB64,
+      chunkCount: 0,
+      fileCount,
+      connectedNumber: connectedNum,
       writerId: SERVER_INSTANCE_ID,
       updatedAt: now,
     };
+    // Keep a local encrypted mirror alongside creds.json for instant crash/wake recovery
+    writeJsonFileSafe(WA_LOCAL_VAULT_FILE, localMirrorRecord, 0o600);
 
-    await set(ref(rtdbInstance, 'meta/waAuthVault'), record);
+    if (!rtdbInstance) {
+      waVaultState.lastError = 'Cloud Database not connected yet. Retrying backup shortly.';
+      scheduleWaVaultRetry(5000);
+      return;
+    }
+
+    if (cipherB64.length > WA_VAULT_CHUNK_SIZE) {
+      const totalChunks = Math.ceil(cipherB64.length / WA_VAULT_CHUNK_SIZE);
+      const chunksMap: Record<string, string> = {};
+      for (let i = 0; i < totalChunks; i++) {
+        chunksMap[String(i)] = cipherB64.slice(
+          i * WA_VAULT_CHUNK_SIZE,
+          (i + 1) * WA_VAULT_CHUNK_SIZE
+        );
+      }
+      await set(ref(rtdbInstance, 'meta/waAuthVaultChunks'), chunksMap);
+      const chunkedRecord: WaAuthVaultRtdbRecord = {
+        v: 2,
+        iv: iv.toString('base64'),
+        tag: authTag.toString('base64'),
+        chunkCount: totalChunks,
+        fileCount,
+        connectedNumber: connectedNum,
+        writerId: SERVER_INSTANCE_ID,
+        updatedAt: now,
+      };
+      await set(ref(rtdbInstance, 'meta/waAuthVault'), chunkedRecord);
+    } else {
+      await set(ref(rtdbInstance, 'meta/waAuthVault'), localMirrorRecord);
+      void remove(ref(rtdbInstance, 'meta/waAuthVaultChunks')).catch(() => {});
+    }
+
     localWaVaultSyncedAt = now;
-  } catch {
-    // ignore transient RTDB vault write error
+    waVaultDirty = false;
+    waVaultState.synced = true;
+    waVaultState.updatedAt = now;
+    waVaultState.connectedNumber = connectedNum;
+    waVaultState.fileCount = fileCount;
+    waVaultState.lastError = null;
+  } catch (err) {
+    waVaultDirty = true;
+    waVaultState.lastError =
+      (err as Error)?.message || 'Cloud session backup failed temporarily. Retrying…';
+    console.warn('[wa-vault] Cloud backup push failed:', waVaultState.lastError);
+    scheduleWaVaultRetry(5000);
   } finally {
     isPushingWaVault = false;
+    if (pendingWaVaultPush && !explicitUnlinkRequested && hasRegisteredWhatsAppCreds()) {
+      pendingWaVaultPush = false;
+      schedulePushWaAuthVaultToRtdb(250);
+    }
   }
 }
 
 function schedulePushWaAuthVaultToRtdb(delayMs = 900): void {
   if (explicitUnlinkRequested || isShuttingDown) return;
+  waVaultDirty = true;
   if (waVaultPushTimer) {
     clearTimeout(waVaultPushTimer);
   }
@@ -3279,20 +3445,62 @@ function schedulePushWaAuthVaultToRtdb(delayMs = 900): void {
 }
 
 async function restoreWaAuthVaultFromRtdbIfNeeded(): Promise<boolean> {
-  if (!rtdbInstance || explicitUnlinkRequested) return false;
+  if (explicitUnlinkRequested) return false;
   if (waState.status === 'connected' && waSocket) return true;
 
   try {
     await ensureAdminAuthHydratedFromRtdb();
-    const snap = await get(ref(rtdbInstance, 'meta/waAuthVault'));
-    const vault = snap.val() as Partial<WaAuthVaultRtdbRecord> | null;
-    if (
-      !vault ||
-      vault.v !== 1 ||
-      typeof vault.iv !== 'string' ||
-      typeof vault.tag !== 'string' ||
-      typeof vault.data !== 'string'
-    ) {
+
+    let vault: Partial<WaAuthVaultRtdbRecord> | null = null;
+    let cipherB64 = '';
+    let fromRemoteRtdb = false;
+
+    if (rtdbInstance) {
+      try {
+        const snap = await get(ref(rtdbInstance, 'meta/waAuthVault'));
+        const remoteVal = snap.val() as Partial<WaAuthVaultRtdbRecord> | null;
+        if (
+          remoteVal &&
+          (remoteVal.v === 1 || remoteVal.v === 2) &&
+          typeof remoteVal.iv === 'string' &&
+          typeof remoteVal.tag === 'string'
+        ) {
+          vault = remoteVal;
+          fromRemoteRtdb = true;
+          waVaultState.synced = true;
+          waVaultState.updatedAt =
+            typeof remoteVal.updatedAt === 'number' ? remoteVal.updatedAt : waVaultState.updatedAt;
+          waVaultState.connectedNumber =
+            typeof remoteVal.connectedNumber === 'string'
+              ? remoteVal.connectedNumber
+              : waVaultState.connectedNumber;
+          waVaultState.fileCount =
+            typeof remoteVal.fileCount === 'number'
+              ? remoteVal.fileCount
+              : waVaultState.fileCount;
+        }
+      } catch {
+        // Fallback to local mirror if RTDB is temporarily unreachable
+      }
+    }
+
+    if (!vault) {
+      const localMirror = readJsonFileSafe<Partial<WaAuthVaultRtdbRecord> | null>(
+        WA_LOCAL_VAULT_FILE,
+        null
+      );
+      if (
+        localMirror &&
+        (localMirror.v === 1 || localMirror.v === 2) &&
+        typeof localMirror.iv === 'string' &&
+        typeof localMirror.tag === 'string' &&
+        typeof localMirror.data === 'string'
+      ) {
+        vault = localMirror;
+      }
+    }
+
+    if (!vault || typeof vault.iv !== 'string' || typeof vault.tag !== 'string') {
       return hasRegisteredWhatsAppCreds();
     }
 
@@ -3302,9 +3510,37 @@ async function restoreWaAuthVaultFromRtdbIfNeeded(): Promise<boolean> {
       return true;
     }
 
+    if (typeof vault.data === 'string' && vault.data.length > 0) {
+      cipherB64 = vault.data;
+    } else if (
+      fromRemoteRtdb &&
+      rtdbInstance &&
+      typeof vault.chunkCount === 'number' &&
+      vault.chunkCount > 0
+    ) {
+      const chunksSnap = await get(ref(rtdbInstance, 'meta/waAuthVaultChunks'));
+      const chunksObj = chunksSnap.val() as Record<string, unknown> | null;
+      if (!chunksObj || typeof chunksObj !== 'object') {
+        return localHasRegistered;
+      }
+      const parts: string[] = [];
+      for (let i = 0; i < vault.chunkCount; i++) {
+        const chunk = chunksObj[String(i)];
+        if (typeof chunk !== 'string') {
+          return localHasRegistered;
+        }
+        parts.push(chunk);
+      }
+      cipherB64 = parts.join('');
+    }
+
+    if (!cipherB64) {
+      return localHasRegistered;
+    }
+
     const ivBuf = Buffer.from(vault.iv, 'base64');
     const tagBuf = Buffer.from(vault.tag, 'base64');
-    const cipherBuf = Buffer.from(vault.data, 'base64');
+    const cipherBuf = Buffer.from(cipherB64, 'base64');
     if (ivBuf.length !== 12 || tagBuf.length !== 16 || cipherBuf.length === 0) {
       return localHasRegistered;
     }
@@ -3321,6 +3557,9 @@ async function restoreWaAuthVaultFromRtdbIfNeeded(): Promise<boolean> {
       }
     }
     if (!decryptedCompressed) {
+      waVaultState.lastError =
+        'Cloud session backup found, but could not be unlocked with the current Admin PIN key.';
+      console.warn('[wa-vault] Decryption failed across all candidate keys.');
       return localHasRegistered;
     }
 
@@ -3340,6 +3579,24 @@ async function restoreWaAuthVaultFromRtdbIfNeeded(): Promise<boolean> {
       ? WHATSAPP_AUTH_DIR
       : WHATSAPP_AUTH_DIR + path.sep;
 
+    // Clean stale files if replacing unregistered state or a different linked phone identity
+    const localMeId = getLocalCredsMeId();
+    const vaultMeId = extractCredsMeId(rawCreds);
+    if (!localHasRegistered || (localMeId && vaultMeId && localMeId !== vaultMeId)) {
+      for (const existing of fs.readdirSync(WHATSAPP_AUTH_DIR)) {
+        if (existing.endsWith('.json') || existing.endsWith('.tmp')) {
+          const rmTarget = path.resolve(WHATSAPP_AUTH_DIR, existing);
+          if (rmTarget.startsWith(safeDirPrefix)) {
+            try {
+              fs.rmSync(rmTarget, { force: true });
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    }
+
     for (const [name, content] of Object.entries(parsed.files)) {
       if (
         typeof content !== 'string' ||
@@ -3357,8 +3614,19 @@ async function restoreWaAuthVaultFromRtdbIfNeeded(): Promise<boolean> {
 
     backupWhatsAppCredsSafe();
     localWaVaultSyncedAt = remoteUpdatedAt;
+    waVaultState.synced = fromRemoteRtdb || waVaultState.synced;
+    waVaultState.updatedAt = remoteUpdatedAt;
+    waVaultState.connectedNumber =
+      typeof vault.connectedNumber === 'string'
+        ? vault.connectedNumber
+        : vaultMeId
+          ? `+${vaultMeId}`
+          : null;
+    waVaultState.fileCount = Object.keys(parsed.files).length;
+    waVaultState.lastError = null;
     return true;
-  } catch {
+  } catch (err) {
+    console.warn('[wa-vault] Restore failed:', (err as Error)?.message);
     return hasRegisteredWhatsAppCreds();
   }
 }
@@ -3426,8 +3694,8 @@ async function startWhatsAppConnection(pairingPhoneRaw = ''): Promise<void> {
     const origKeysSet = state.keys.set.bind(state.keys);
     state.keys.set = async (data) => {
       await origKeysSet(data);
-      if (state.creds.registered || waState.status === 'connected') {
-        schedulePushWaAuthVaultToRtdb(1400);
+      if (state.creds.registered || Boolean(state.creds.me?.id) || waState.status === 'connected') {
+        schedulePushWaAuthVaultToRtdb(900);
       }
     };
 
@@ -3447,6 +3715,9 @@ async function startWhatsAppConnection(pairingPhoneRaw = ''): Promise<void> {
       printQRInTerminal: false,
       markOnlineOnConnect: false,
       syncFullHistory: false,
+      fireInitQueries: true,
+      retryRequestDelayMs: 500,
+      maxMsgRetryCount: 5,
       keepAliveIntervalMs: 20_000,
       connectTimeoutMs: 60_000,
       defaultQueryTimeoutMs: 60_000,
@@ -3457,7 +3728,7 @@ async function startWhatsAppConnection(pairingPhoneRaw = ''): Promise<void> {
       await saveCreds();
       backupWhatsAppCredsSafe();
       if (state.creds.registered || Boolean(state.creds.me?.id)) {
-        schedulePushWaAuthVaultToRtdb(700);
+        schedulePushWaAuthVaultToRtdb(250);
       }
     });
 
@@ -3517,6 +3788,7 @@ async function startWhatsAppConnection(pairingPhoneRaw = ''): Promise<void> {
         const rawUserId = sock.user?.id || '';
         const connectedPhone = rawUserId.split(':')[0].split('@')[0] || 'Linked';
         connectionReplacedAtMs = 0;
+        waReconnectAttempts = 0;
         waState.status = 'connected';
         waState.qrDataUrl = null;
         waState.pairingCode = null;
@@ -3532,6 +3804,14 @@ async function startWhatsAppConnection(pairingPhoneRaw = ''): Promise<void> {
         const statusCode = Number(
           (lastDisconnect?.error as { output?: { statusCode?: number } })?.output?.statusCode || 0
         );
+        const closeMessage = String((lastDisconnect?.error as Error)?.message || '').slice(0, 120);
+        if (statusCode !== DisconnectReason.restartRequired) {
+          console.warn(
+            `[wa] Connection closed (code=${statusCode || 'unknown'}${
+              closeMessage ? `, reason=${closeMessage}` : ''
+            })`
+          );
+        }
 
         waSocket = null;
         waState.qrDataUrl = null;
@@ -3560,7 +3840,8 @@ async function startWhatsAppConnection(pairingPhoneRaw = ''): Promise<void> {
         }
 
         if (statusCode === DisconnectReason.loggedOut) {
-          // Verify whether another deployment is actively connected or rotated the Cloud Vault before wiping!
+          // Wait briefly and verify whether another deployment is actively connected or rotated the Cloud Vault before wiping!
+          await new Promise((resolve) => setTimeout(resolve, 1500));
           await refreshRemoteWaRuntimeFromRtdb();
           if (isRemoteCloudWorkerActive()) {
             connectionReplacedAtMs = Date.now();
@@ -3595,8 +3876,8 @@ async function startWhatsAppConnection(pairingPhoneRaw = ''): Promise<void> {
           waState.status = 'disconnected';
           waState.connectedNumber = null;
           waState.lastError =
-            'WhatsApp session was unlinked from phone. Scan QR code once to relink.';
-          localWaVaultSyncedAt = 0;
+            'WhatsApp session was unlinked from phone. Scan QR code or enter pairing code once to relink.';
+          clearWaAuthVaultState();
           try {
             fs.rmSync(WHATSAPP_AUTH_DIR, { recursive: true, force: true });
             fs.mkdirSync(WHATSAPP_AUTH_DIR, { recursive: true });
@@ -3605,6 +3886,7 @@ async function startWhatsAppConnection(pairingPhoneRaw = ''): Promise<void> {
           }
           if (rtdbInstance) {
             void remove(ref(rtdbInstance, 'meta/waAuthVault')).catch(() => {});
+            void remove(ref(rtdbInstance, 'meta/waAuthVaultChunks')).catch(() => {});
           }
           return;
         }
@@ -3622,9 +3904,13 @@ async function startWhatsAppConnection(pairingPhoneRaw = ''): Promise<void> {
           return;
         }
 
-        // Transient network reset / restartRequired (515 right after QR or Pairing Code acceptance!) — auto-reconnect preserving creds!
+        // Transient network reset / sleep / restartRequired (515 right after QR or Pairing Code acceptance!) — auto-reconnect preserving creds forever!
         waState.status = 'connecting';
-        const delayMs = statusCode === DisconnectReason.restartRequired ? 1000 : 4000;
+        const isImmediateRestart = statusCode === DisconnectReason.restartRequired;
+        waReconnectAttempts = isImmediateRestart ? 0 : Math.min(waReconnectAttempts + 1, 6);
+        const delayMs = isImmediateRestart
+          ? 1000
+          : Math.min(2000 * Math.pow(2, waReconnectAttempts - 1), 20_000);
         if (waReconnectTimer) clearTimeout(waReconnectTimer);
         waReconnectTimer = setTimeout(() => {
           void (async () => {
@@ -3677,13 +3963,16 @@ async function tryAutoResumeWhatsAppSafely(): Promise<void> {
   }
 }
 
-// Publish WhatsApp 24x7 heartbeat every 14s when locally connected,
-// drain any pending relay jobs, and auto-resume encrypted Cloud Vault credentials if no remote worker is active.
+// Publish WhatsApp 24x7 heartbeat every 12-18s when locally connected,
+// flush pending Cloud Vault backups if dirty, drain relay jobs, and auto-resume encrypted Cloud Vault credentials if no remote worker is active.
 setInterval(
   () => {
     if (waState.status === 'connected' && waSocket) {
       void publishLocalWaRuntimeStatusToRtdb();
       void drainPendingWaDispatchQueueFromRtdb();
+      if (waVaultDirty || !waVaultState.synced) {
+        void pushWaAuthVaultToRtdbImmediate();
+      }
       return;
     }
     void tryAutoResumeWhatsAppSafely();
@@ -3791,6 +4080,7 @@ async function sendPrestairWhatsAppReplyWithSingleImage(
     secondCaptionText?: string;
     sendThird?: boolean;
     thirdCaptionText?: string;
+    thirdLinkButtons?: WhatsAppLinkButton[];
   }
 ): Promise<void> {
   await ensureWaMetaHydratedFromRtdb();
@@ -3835,15 +4125,22 @@ async function sendPrestairWhatsAppReplyWithSingleImage(
     sentCount += 1;
   }
 
-  // Message 3: Third Separate Attachment (Video / PDF / Image / Any File) + Text Confirmation
+  // Message 3: Third Separate Attachment (Video / PDF / Image / Any File) + Text & Catalog Link(s)
   if (shouldSendThird) {
     if (sentCount > 0) {
       await new Promise((resolve) => setTimeout(resolve, 1400));
     }
     const thirdAttachment = resolveSlotAttachment(3);
-    const cleanThirdCaption =
+    const baseThirdCaption =
       (options?.thirdCaptionText ?? waSettings.thirdMessageTemplate).trim() ||
       DEFAULT_PRESTAIR_THIRD_WHATSAPP_REPLY;
+    const effectiveButtons = Array.isArray(options?.thirdLinkButtons)
+      ? sanitizeWhatsAppLinkButtons(options.thirdLinkButtons)
+      : waSettings.thirdLinkButtons;
+    const cleanThirdCaption = buildThirdMessageWithLinkButtons(
+      baseThirdCaption,
+      effectiveButtons
+    );
     await sendSingleWhatsAppAttachmentOrText(jid, cleanThirdCaption, thirdAttachment);
     sentCount += 1;
   }
@@ -4001,6 +4298,7 @@ async function startServer(): Promise<void> {
   // Auto-resume saved/cloud-encrypted WhatsApp session (Production/Railway gets priority at 2.5s; Dev waits 6.5s so Railway leads 24x7)
   setTimeout(
     () => {
+      void refreshWaAuthVaultMetaFromRtdb();
       void tryAutoResumeWhatsAppSafely();
     },
     isProduction ? 2500 : 6500
@@ -4128,6 +4426,9 @@ async function startServer(): Promise<void> {
     };
     persistAdminAuthLocal();
     await pushAdminAuthToRtdb();
+    if (hasRegisteredWhatsAppCreds()) {
+      void pushWaAuthVaultToRtdbImmediate();
+    }
     clearFailedAuthAttempts(ip);
 
     const token = issueNewAdminSessionToken();
@@ -4682,6 +4983,14 @@ async function startServer(): Promise<void> {
       connectedNumber: waState.connectedNumber,
       cloudWorkerConnected: cloudActive,
       cloudConnectedNumber: cloudActive ? remoteWaRuntime?.connectedNumber ?? null : null,
+      isProductionServer: isProduction,
+      cloudVault: {
+        synced: waVaultState.synced,
+        updatedAt: waVaultState.updatedAt,
+        connectedNumber: waVaultState.connectedNumber,
+        fileCount: waVaultState.fileCount,
+        lastError: waVaultState.lastError,
+      },
       lastError: waState.lastError,
       settings: {
         autoReplyEnabled: waSettings.autoReplyEnabled,
@@ -4691,6 +5000,7 @@ async function startServer(): Promise<void> {
         secondMessageTemplate: waSettings.secondMessageTemplate,
         thirdMessageEnabled: waSettings.thirdMessageEnabled,
         thirdMessageTemplate: waSettings.thirdMessageTemplate,
+        thirdLinkButtons: waSettings.thirdLinkButtons,
         adminNotifyPhone: waSettings.adminNotifyPhone,
       },
       replyImage: getReplyImageStatusPayload(waReplyImage),
@@ -4750,10 +5060,14 @@ async function startServer(): Promise<void> {
 
   app.post('/api/whatsapp/disconnect', requireAdminAuth, async (_req: Request, res: Response) => {
     explicitUnlinkRequested = true;
-    localWaVaultSyncedAt = 0;
+    clearWaAuthVaultState();
     if (waVaultPushTimer) {
       clearTimeout(waVaultPushTimer);
       waVaultPushTimer = null;
+    }
+    if (waVaultRetryTimer) {
+      clearTimeout(waVaultRetryTimer);
+      waVaultRetryTimer = null;
     }
     if (waReconnectTimer) {
       clearTimeout(waReconnectTimer);
@@ -4780,6 +5094,7 @@ async function startServer(): Promise<void> {
     waState.lastError = null;
     if (rtdbInstance) {
       void remove(ref(rtdbInstance, 'meta/waAuthVault')).catch(() => {});
+      void remove(ref(rtdbInstance, 'meta/waAuthVaultChunks')).catch(() => {});
       if (remoteWaRuntime?.instanceId === SERVER_INSTANCE_ID) {
         void remove(ref(rtdbInstance, 'meta/waRuntimeStatus')).catch(() => {});
       }
@@ -4821,6 +5136,9 @@ async function startServer(): Promise<void> {
         typeof body.thirdMessageTemplate === 'string' && body.thirdMessageTemplate.trim()
           ? body.thirdMessageTemplate.slice(0, 4000)
           : DEFAULT_PRESTAIR_THIRD_WHATSAPP_REPLY,
+      thirdLinkButtons: Array.isArray(body.thirdLinkButtons)
+        ? sanitizeWhatsAppLinkButtons(body.thirdLinkButtons)
+        : waSettings.thirdLinkButtons,
       adminNotifyPhone:
         typeof body.adminNotifyPhone === 'string'
           ? sanitizeField(body.adminNotifyPhone, 32)
@@ -5089,6 +5407,7 @@ async function startServer(): Promise<void> {
           secondMessageTemplate: waSettings.secondMessageTemplate,
           thirdMessageEnabled: waSettings.thirdMessageEnabled,
           thirdMessageTemplate: waSettings.thirdMessageTemplate,
+          thirdLinkButtons: waSettings.thirdLinkButtons,
           adminNotifyPhone: waSettings.adminNotifyPhone,
         },
         replyImage: getReplyImageStatusPayload(waReplyImage),
@@ -5247,10 +5566,14 @@ async function startServer(): Promise<void> {
         typeof req.body?.sendThird === 'boolean'
           ? req.body.sendThird
           : waSettings.thirdMessageEnabled;
-      const thirdText =
+      const thirdTextRaw =
         typeof req.body?.thirdText === 'string' && req.body.thirdText.trim()
           ? req.body.thirdText.slice(0, 4000)
           : waSettings.thirdMessageTemplate;
+      const thirdButtonsForTest = Array.isArray(req.body?.thirdLinkButtons)
+        ? sanitizeWhatsAppLinkButtons(req.body.thirdLinkButtons)
+        : waSettings.thirdLinkButtons;
+      const thirdText = buildThirdMessageWithLinkButtons(thirdTextRaw, thirdButtonsForTest);
 
       const digits = normalizePhoneForWhatsApp(phone);
       if (!digits || digits.length < 8) {
@@ -5274,7 +5597,8 @@ async function startServer(): Promise<void> {
             sendSecond,
             secondCaptionText: secondText,
             sendThird,
-            thirdCaptionText: thirdText,
+            thirdCaptionText: thirdTextRaw,
+            thirdLinkButtons: thirdButtonsForTest,
           });
           res.json({ ok: true, relayedViaCloud: false, activeCount });
         } catch (err) {
@@ -5306,6 +5630,23 @@ async function startServer(): Promise<void> {
       });
     }
   );
+
+  // --------------------------------------------------------------------------
+  // Customer Branded Catalog Buttons Page (Public Read-Only: No PII/Secrets)
+  // --------------------------------------------------------------------------
+  app.get('/api/public/catalogs', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    await ensureWaMetaHydratedFromRtdb();
+    const buttons = sanitizeWhatsAppLinkButtons(waSettings.thirdLinkButtons).map(
+      ({ id, label, url }) => ({ id, label, url })
+    );
+    res.json({
+      ok: true,
+      title: 'Prestair System LLP',
+      subtitle: 'Food Service Equipments',
+      buttons,
+    });
+  });
 
   // --------------------------------------------------------------------------
   // Customer Thank-You Showcase Image Endpoints (Public Display + Admin Control)
@@ -5419,22 +5760,39 @@ async function startServer(): Promise<void> {
     if (isShuttingDown) return;
     isShuttingDown = true;
     const wasConnectedHere = waState.status === 'connected';
+    const hasRegisteredCreds = hasRegisteredWhatsAppCreds();
     if (waVaultPushTimer) {
       clearTimeout(waVaultPushTimer);
       waVaultPushTimer = null;
     }
+    if (waVaultRetryTimer) {
+      clearTimeout(waVaultRetryTimer);
+      waVaultRetryTimer = null;
+    }
     backupWhatsAppCredsSafe();
     cleanupActiveSocketOnly();
     void (async () => {
-      if (rtdbInstance && wasConnectedHere) {
-        await pushWaAuthVaultToRtdbImmediate().catch(() => {});
-        await remove(ref(rtdbInstance, 'meta/waRuntimeStatus')).catch(() => {});
+      if (rtdbInstance) {
+        if (hasRegisteredCreds && !explicitUnlinkRequested) {
+          await pushWaAuthVaultToRtdbImmediate().catch(() => {});
+        }
+        if (wasConnectedHere) {
+          try {
+            const snap = await get(ref(rtdbInstance, 'meta/waRuntimeStatus'));
+            const cur = snap.val() as Partial<RemoteWaRuntimeStatus> | null;
+            if (cur?.instanceId === SERVER_INSTANCE_ID) {
+              await remove(ref(rtdbInstance, 'meta/waRuntimeStatus')).catch(() => {});
+            }
+          } catch {
+            // ignore
+          }
+        }
       }
       httpServer.close(() => {
         process.exit(0);
       });
     })();
-    setTimeout(() => process.exit(0), 3500).unref();
+    setTimeout(() => process.exit(0), 4000).unref();
   };
 
   process.on('SIGTERM', handleGracefulShutdown);

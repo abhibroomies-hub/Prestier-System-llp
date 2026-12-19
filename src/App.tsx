@@ -49,6 +49,7 @@ import {
 import { HiddenWhatsAppSidebar } from './components/HiddenWhatsAppSidebar';
 import { GoogleSheetAppsScriptPanel } from './components/GoogleSheetAppsScriptPanel';
 import { ShowcaseAdminPanel } from './components/ShowcaseAdminPanel';
+import { CatalogsPage } from './components/CatalogsPage';
 
 const FACTORY_BG_SRC =
   '/src/assets/images/stainless_steel_equipment_factory_1795544754673.jpg';
@@ -64,7 +65,41 @@ const INITIAL_FORM: LeadFormInput = {
   productInterest: [],
 };
 
+function isCatalogsRoute(pathname: string): boolean {
+  const clean = pathname.replace(/\/+$/, '').toLowerCase();
+  return clean === '/catalogs' || clean === '/catalog';
+}
+
 export default function App() {
+  const [pathname, setPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/'
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      setPathname(window.location.pathname);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigateTo = useCallback((nextPath: string) => {
+    if (typeof window === 'undefined') return;
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    setPathname(nextPath);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, []);
+
+  if (isCatalogsRoute(pathname)) {
+    return <CatalogsPage onNavigateHome={() => navigateTo('/')} />;
+  }
+
+  return <LeadPortalApp />;
+}
+
+function LeadPortalApp() {
   const [form, setForm] = useState<LeadFormInput>(INITIAL_FORM);
   const [errors, setErrors] = useState<Partial<Record<keyof LeadFormInput, string>>>({});
   const [activeLeadId, setActiveLeadId] = useState<string>(() => generateLeadId());
