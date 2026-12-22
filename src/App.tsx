@@ -14,13 +14,23 @@ import {
   generateLeadId,
   generateSessionToken,
   hasAnyLeadContent,
+  mergeScannedCardIntoForm,
   normalizeLeadRecord,
   sanitizeLeadInput,
   validateLeadForSubmit,
+  type CardScanResult,
   type LeadFormInput,
   type LeadRecord,
   type LeadStatus,
 } from './utils/leadLogic';
+import {
+  getOfflineDraftCounts,
+  loadOfflineDrafts,
+  removeOfflineDraft,
+  saveOfflineDrafts,
+  upsertOfflineDraft,
+  type OfflineDraftItem,
+} from './utils/offlineDrafts';
 import {
   deleteFirestoreLead,
   deleteRealtimeDbLead,
@@ -41,7 +51,16 @@ import {
   upsertLeadInGoogleSheet,
   type ConnectedSpreadsheet,
 } from './services/googleSheets';
-import { LeadCaptureForm } from './components/LeadCaptureForm';
+import {
+  LeadCaptureForm,
+  type ScanFeedbackBanner,
+} from './components/LeadCaptureForm';
+import {
+  CardScannerModal,
+  OfflineDraftsModal,
+  playScanSuccessBeep,
+  requestCardScan,
+} from './components/CardScannerModal';
 import {
   LiveGoogleSheetTable,
   type RtdbAdminStatus,
@@ -106,14 +125,32 @@ function LeadPortalApp() {
   const [sessionToken, setSessionToken] = useState<string>(() => generateSessionToken());
   const [bgFailed, setBgFailed] = useState(false);
 
-  const [syncState, setSyncState] = useState<'idle' | 'saving' | 'saved_partial' | 'confirmed'>(
-    'idle'
-  );
+  const [syncState, setSyncState] = useState<
+    'idle' | 'saving' | 'saved_partial' | 'saved_offline' | 'confirmed'
+  >('idle');
   const [lastSavedTime, setLastSavedTime] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submittedLeadId, setSubmittedLeadId] = useState<string | null>(null);
   const [whatsappSentAuto, setWhatsappSentAuto] = useState(false);
   const [whatsappDirectUrl, setWhatsappDirectUrl] = useState<string | null>(null);
+
+  // Visiting Card Camera Scanner & Offline Drafts State
+  const [offlineDrafts, setOfflineDrafts] = useState<OfflineDraftItem[]>(() =>
+    loadOfflineDrafts()
+  );
+  const [isCardScannerOpen, setIsCardScannerOpen] = useState(false);
+  const [isOfflineDraftsOpen, setIsOfflineDraftsOpen] = useState(false);
+  const [isBusyDraftId, setIsBusyDraftId] = useState<string | null>(null);
+  const [scanFeedback, setScanFeedback] = useState<ScanFeedbackBanner | null>(null);
+  const [resetUndoSnapshot, setResetUndoSnapshot] = useState<{
+    form: LeadFormInput;
+    activeLeadId: string;
+    sessionToken: string;
+    scanFeedback: ScanFeedbackBanner | null;
+  } | null>(null);
+  const offlineDraftsRef = useRef<OfflineDraftItem[]>(offlineDrafts);
+  offlineDraftsRef.current = offlineDrafts;
+  const isAutoSyncingRef = useRef(false);
 
   const [leads, setLeads] = useState<LeadRecord[]>([]);
   const [rtdbStatus, setRtdbStatus] = useState<RtdbAdminStatus | null>(null);
@@ -495,6 +532,17 @@ function LeadPortalApp() {
     }
   }, []);
 
+  const persistOfflineDraftList = useCallback(
+    (updater: (prev: OfflineDraftItem[]) => OfflineDraftItem[]) => {
+      const next = updater(offlineDraftsRef.current);
+      offlineDraftsRef.current = next;
+      setOfflineDrafts(next);
+      saveOfflineDrafts(next);
+      return next;
+    },
+    []
+  );
+
   const persistLeadRealTime = useCallback(
     async (
       currentLeadId: string,
@@ -507,16 +555,6 @@ function LeadPortalApp() {
       if (status === 'partial' && !hasAnyLeadContent(sanitized)) return null;
 
       setSyncState('saving');
-
-      const apiPromise = fetch('/api/leads/upsert', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          leadId: currentLeadId,
-          ...sanitized,
-          status,
-        }),
-      }).then(async (res) => (res.ok ? res.json() : null));
 
       void saveLeadToRealtimeDb({
         leadId: currentLeadId,
@@ -531,13 +569,64 @@ function LeadPortalApp() {
         status,
       });
 
-      const apiResult = await apiPromise;
+      let apiResult: any = null;
+      let shouldSaveOffline = false;
+      let offlineReason = 'Saved in Offline Drafts — will sync automatically when online.';
 
+      try {
+        const res = await fetch('/api/leads/upsert', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            leadId: currentLeadId,
+            ...sanitized,
+            status,
+          }),
+        });
+        if (res.ok) {
+          apiResult = await res.json().catch(() => ({}));
+        } else if (res.status !== 400) {
+          const errData = (await res.json().catch(() => ({}))) as { error?: string };
+          shouldSaveOffline = true;
+          offlineReason =
+            errData.error || `Server error (${res.status}) — saved safely in Drafts.`;
+        }
+      } catch {
+        shouldSaveOffline = true;
+        offlineReason = 'Internet unavailable — saved safely in Drafts.';
+      }
+
+      const nowIso = new Date().toISOString();
       const nowFormatted = new Date().toLocaleTimeString([], {
         hour: '2-digit',
         minute: '2-digit',
         second: '2-digit',
       });
+
+      if (shouldSaveOffline) {
+        persistOfflineDraftList((prev) =>
+          upsertOfflineDraft(prev, {
+            id: `sync_${currentLeadId}`,
+            leadId: currentLeadId,
+            kind: 'pending_sync',
+            form: sanitized,
+            status,
+            reason: offlineReason,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          })
+        );
+        setLastSavedTime(nowFormatted);
+        setSyncState('saved_offline');
+        return { savedOffline: true, error: offlineReason };
+      }
+
+      if (apiResult) {
+        persistOfflineDraftList((prev) =>
+          removeOfflineDraft(prev, `sync_${currentLeadId}`)
+        );
+      }
+
       setLastSavedTime(nowFormatted);
       setSyncState(status === 'confirmed' ? 'confirmed' : 'saved_partial');
 
@@ -549,8 +638,279 @@ function LeadPortalApp() {
 
       return apiResult;
     },
-    [mergeIncomingLeads, pushLeadToConnectedGoogleSheet]
+    [mergeIncomingLeads, persistOfflineDraftList, pushLeadToConnectedGoogleSheet]
   );
+
+  const handleCardScanned = useCallback(
+    (card: CardScanResult, _imageDataUrl: string, durationMs?: number, rawText?: string) => {
+      setResetUndoSnapshot(null);
+      const effectiveLeadId = deletedLeadIdsRef.current.has(activeLeadId)
+        ? generateLeadId()
+        : activeLeadId;
+      if (effectiveLeadId !== activeLeadId) {
+        setActiveLeadId(effectiveLeadId);
+      }
+
+      const { merged, filledFields } = mergeScannedCardIntoForm(form, card);
+      setForm(merged);
+      setErrors((prev) => {
+        const next = { ...prev };
+        if (card.name) next.name = undefined;
+        if (card.designation) next.designation = undefined;
+        if (card.phone) next.phone = undefined;
+        if (card.companyName) next.companyName = undefined;
+        if (card.city) next.city = undefined;
+        if (card.emailAddress) next.emailAddress = undefined;
+        if (card.outletsCount) next.outletsCount = undefined;
+        if (card.productInterest.length > 0) next.productInterest = undefined;
+        return next;
+      });
+
+      const extras: string[] = [];
+      if (card.alternatePhones.length > 0) {
+        extras.push(`Alt: ${card.alternatePhones.join(', ')}`);
+      }
+      if (card.website) extras.push(`Web: ${card.website}`);
+      if (card.address) extras.push(`Addr: ${card.address}`);
+      if (card.notes) extras.push(card.notes);
+
+      const speedLabel =
+        typeof durationMs === 'number' && durationMs > 0
+          ? ` in ${(durationMs / 1000).toFixed(1)}s`
+          : '';
+      const filledSummary =
+        filledFields.length > 0
+          ? `Filled: ${filledFields.join(', ')}.`
+          : 'Check details below before submitting.';
+
+      setScanFeedback({
+        tone: filledFields.length > 0 ? 'success' : 'warning',
+        title:
+          filledFields.length > 0
+            ? `Card scanned${speedLabel}`
+            : 'Card read with limited text',
+        detail: [filledSummary, ...extras].join(' · '),
+        ...(rawText ? { rawText } : {}),
+      });
+
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      void persistLeadRealTime(
+        effectiveLeadId,
+        sessionToken,
+        merged,
+        syncState === 'confirmed' ? 'confirmed' : 'partial'
+      );
+    },
+    [activeLeadId, form, persistLeadRealTime, sessionToken, syncState]
+  );
+
+  const handleScanFailedSaveDraft = useCallback(
+    (imageDataUrl: string, errorReason: string) => {
+      const effectiveLeadId = deletedLeadIdsRef.current.has(activeLeadId)
+        ? generateLeadId()
+        : activeLeadId;
+      const nowIso = new Date().toISOString();
+      const draftId = `scan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      persistOfflineDraftList((prev) =>
+        upsertOfflineDraft(prev, {
+          id: draftId,
+          leadId: effectiveLeadId,
+          kind: 'pending_scan',
+          form: sanitizeLeadInput(form),
+          status: 'partial',
+          cardImageDataUrl: imageDataUrl,
+          reason: errorReason,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+      );
+      setScanFeedback({
+        tone: 'warning',
+        title: 'Card photo saved in Drafts',
+        detail: `${errorReason} Open Drafts anytime to retry scanning.`,
+      });
+    },
+    [activeLeadId, form, persistOfflineDraftList]
+  );
+
+  const syncSinglePendingDraft = useCallback(
+    async (draft: OfflineDraftItem): Promise<boolean> => {
+      if (draft.kind !== 'pending_sync') return false;
+      const sanitized = sanitizeLeadInput(draft.form);
+      try {
+        const res = await fetch('/api/leads/upsert', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            leadId: draft.leadId,
+            ...sanitized,
+            status: draft.status,
+          }),
+        });
+        if (!res.ok) return false;
+        const data = (await res.json().catch(() => ({}))) as { lead?: unknown };
+        if (data.lead && !deletedLeadIdsRef.current.has(draft.leadId)) {
+          const savedRecord = normalizeLeadRecord(data.lead);
+          mergeIncomingLeads([savedRecord]);
+          void pushLeadToConnectedGoogleSheet(savedRecord);
+        }
+        persistOfflineDraftList((prev) => removeOfflineDraft(prev, draft.id));
+        if (draft.leadId === activeLeadId) {
+          setSyncState(draft.status === 'confirmed' ? 'confirmed' : 'saved_partial');
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [activeLeadId, mergeIncomingLeads, persistOfflineDraftList, pushLeadToConnectedGoogleSheet]
+  );
+
+  const handleSyncOfflineDraft = useCallback(
+    async (draft: OfflineDraftItem) => {
+      setIsBusyDraftId(draft.id);
+      try {
+        const ok = await syncSinglePendingDraft(draft);
+        if (ok) {
+          setScanFeedback({
+            tone: 'success',
+            title: 'Draft synced to server',
+            detail: `${draft.form.name || draft.form.phone || 'Lead'} is now saved live.`,
+          });
+        } else {
+          setScanFeedback({
+            tone: 'warning',
+            title: 'Still unable to sync draft',
+            detail: 'Check your internet connection and try again.',
+          });
+        }
+      } finally {
+        setIsBusyDraftId(null);
+      }
+    },
+    [syncSinglePendingDraft]
+  );
+
+  const handleSyncAllOfflineDrafts = useCallback(async () => {
+    const pendingSyncs = offlineDraftsRef.current.filter((d) => d.kind === 'pending_sync');
+    if (pendingSyncs.length === 0) return;
+    setIsBusyDraftId('__all__');
+    let syncedCount = 0;
+    try {
+      for (const draft of pendingSyncs) {
+        const ok = await syncSinglePendingDraft(draft);
+        if (ok) syncedCount += 1;
+      }
+      if (syncedCount > 0) {
+        setScanFeedback({
+          tone: 'success',
+          title: `Synced ${syncedCount} offline draft${syncedCount === 1 ? '' : 's'}`,
+          detail: 'All synced leads are now saved live.',
+        });
+      } else {
+        setScanFeedback({
+          tone: 'warning',
+          title: 'Could not sync offline drafts yet',
+          detail: 'Internet or server may still be unreachable.',
+        });
+      }
+    } finally {
+      setIsBusyDraftId(null);
+    }
+  }, [syncSinglePendingDraft]);
+
+  const handleRetryScanDraft = useCallback(
+    async (draft: OfflineDraftItem) => {
+      if (!draft.cardImageDataUrl) return;
+      setIsBusyDraftId(draft.id);
+      try {
+        const res = await requestCardScan(draft.cardImageDataUrl);
+        if (!res.ok) {
+          const nowIso = new Date().toISOString();
+          persistOfflineDraftList((prev) =>
+            upsertOfflineDraft(prev, {
+              ...draft,
+              reason: res.error,
+              updatedAt: nowIso,
+            })
+          );
+          setScanFeedback({
+            tone: 'warning',
+            title: 'Retry scan failed',
+            detail: res.error,
+          });
+          return;
+        }
+        persistOfflineDraftList((prev) => removeOfflineDraft(prev, draft.id));
+        setIsOfflineDraftsOpen(false);
+        playScanSuccessBeep();
+        handleCardScanned(res.card, draft.cardImageDataUrl, res.durationMs, res.rawText);
+      } finally {
+        setIsBusyDraftId(null);
+      }
+    },
+    [handleCardScanned, persistOfflineDraftList]
+  );
+
+  const handleRestoreOfflineDraft = useCallback((draft: OfflineDraftItem) => {
+    setActiveLeadId(draft.leadId);
+    setForm({
+      ...draft.form,
+      phone: draft.form.phone || '+91 ',
+    });
+    setErrors({});
+    setIsOfflineDraftsOpen(false);
+    setScanFeedback({
+      tone: 'warning',
+      title: 'Draft loaded into form',
+      detail: 'Review details and tap Submit Inquiry when ready.',
+    });
+  }, []);
+
+  const handleDeleteOfflineDraft = useCallback(
+    (id: string) => {
+      persistOfflineDraftList((prev) => removeOfflineDraft(prev, id));
+    },
+    [persistOfflineDraftList]
+  );
+
+  useEffect(() => {
+    const flushPendingSyncs = async () => {
+      if (isAutoSyncingRef.current) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      const pending = offlineDraftsRef.current.filter((d) => d.kind === 'pending_sync');
+      if (pending.length === 0) return;
+
+      isAutoSyncingRef.current = true;
+      let synced = 0;
+      try {
+        for (const draft of pending) {
+          const ok = await syncSinglePendingDraft(draft);
+          if (ok) synced += 1;
+        }
+        if (synced > 0) {
+          setScanFeedback({
+            tone: 'success',
+            title: `Auto-synced ${synced} offline draft${synced === 1 ? '' : 's'}`,
+            detail: 'Connection restored — your saved form data is now synced.',
+          });
+        }
+      } finally {
+        isAutoSyncingRef.current = false;
+      }
+    };
+
+    const handleOnline = () => {
+      void flushPendingSyncs();
+    };
+
+    void flushPendingSyncs();
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [syncSinglePendingDraft]);
 
   const handleFieldChange = <K extends keyof LeadFormInput>(
     field: K,
@@ -568,6 +928,9 @@ function LeadPortalApp() {
       [field]: value,
     };
     setForm(updatedForm);
+    if (resetUndoSnapshot) {
+      setResetUndoSnapshot(null);
+    }
 
     if (errors[field]) {
       setErrors((prev) => ({ ...prev, [field]: undefined }));
@@ -663,6 +1026,16 @@ function LeadPortalApp() {
         sanitized,
         'confirmed'
       );
+      if (result?.savedOffline) {
+        setSyncState('saved_offline');
+        setScanFeedback({
+          tone: 'warning',
+          title: 'Saved in Offline Drafts',
+          detail:
+            'Internet or server unavailable. Your complete inquiry is safely saved and will auto-sync when online.',
+        });
+        return;
+      }
       setSubmittedLeadId(activeLeadId);
       setWhatsappSentAuto(Boolean(result?.whatsappQueuedInBackground));
       const waMsg = buildWhatsAppConfirmationMessage(sanitized);
@@ -673,6 +1046,11 @@ function LeadPortalApp() {
   };
 
   const handleStartNewLead = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    setResetUndoSnapshot(null);
     setForm(INITIAL_FORM);
     setErrors({});
     setActiveLeadId(generateLeadId());
@@ -681,7 +1059,50 @@ function LeadPortalApp() {
     setSubmittedLeadId(null);
     setWhatsappSentAuto(false);
     setWhatsappDirectUrl(null);
+    setScanFeedback(null);
   }, []);
+
+  const canResetForm = hasAnyLeadContent(form) || Boolean(scanFeedback);
+
+  const handleResetForm = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (hasAnyLeadContent(form) || scanFeedback) {
+      setResetUndoSnapshot({
+        form: {
+          ...form,
+          productInterest: Array.isArray(form.productInterest)
+            ? [...form.productInterest]
+            : [],
+        },
+        activeLeadId,
+        sessionToken,
+        scanFeedback,
+      });
+    }
+    setForm(INITIAL_FORM);
+    setErrors({});
+    setActiveLeadId(generateLeadId());
+    setSessionToken(generateSessionToken());
+    setSyncState('idle');
+    setLastSavedTime(null);
+    setSubmittedLeadId(null);
+    setWhatsappSentAuto(false);
+    setWhatsappDirectUrl(null);
+    setScanFeedback(null);
+  }, [activeLeadId, form, scanFeedback, sessionToken]);
+
+  const handleUndoReset = useCallback(() => {
+    if (!resetUndoSnapshot) return;
+    setForm(resetUndoSnapshot.form);
+    setActiveLeadId(resetUndoSnapshot.activeLeadId);
+    setSessionToken(resetUndoSnapshot.sessionToken);
+    setScanFeedback(resetUndoSnapshot.scanFeedback);
+    setErrors({});
+    setResetUndoSnapshot(null);
+  }, [resetUndoSnapshot]);
 
   const handleGoogleSignIn = async () => {
     setIsSigningInGoogle(true);
@@ -1018,11 +1439,39 @@ function LeadPortalApp() {
           whatsappDirectUrl={whatsappDirectUrl}
           showcaseImageSrc={showcaseImageSrc}
           showcaseHidden={showcaseHidden}
+          offlineDraftCount={getOfflineDraftCounts(offlineDrafts).total}
+          scanFeedback={scanFeedback}
+          onDismissScanFeedback={() => setScanFeedback(null)}
+          onOpenCardScanner={() => setIsCardScannerOpen(true)}
+          onOpenOfflineDrafts={() => setIsOfflineDraftsOpen(true)}
+          onResetForm={handleResetForm}
+          canResetForm={canResetForm}
+          resetUndoNotice={Boolean(resetUndoSnapshot)}
+          onUndoReset={handleUndoReset}
           onFieldChange={handleFieldChange}
           onSubmit={handleSubmit}
           onStartNewLead={handleStartNewLead}
         />
       </main>
+
+      <CardScannerModal
+        isOpen={isCardScannerOpen}
+        onClose={() => setIsCardScannerOpen(false)}
+        onCardScanned={handleCardScanned}
+        onScanFailedSaveDraft={handleScanFailedSaveDraft}
+      />
+
+      <OfflineDraftsModal
+        isOpen={isOfflineDraftsOpen}
+        drafts={offlineDrafts}
+        isBusyId={isBusyDraftId}
+        onClose={() => setIsOfflineDraftsOpen(false)}
+        onRestoreForm={handleRestoreOfflineDraft}
+        onRetryScan={(draft) => void handleRetryScanDraft(draft)}
+        onSyncDraft={(draft) => void handleSyncOfflineDraft(draft)}
+        onSyncAll={() => void handleSyncAllOfflineDrafts()}
+        onDeleteDraft={handleDeleteOfflineDraft}
+      />
 
       {/* Mobile-Friendly Password-Protected Admin Modal */}
       {isAdminModalOpen && (

@@ -2,14 +2,18 @@
 import React, { useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertCircle,
   Briefcase,
   Building2,
+  Camera,
   CheckCircle2,
   ExternalLink,
+  FolderClock,
   Loader2,
   Mail,
   MapPin,
   Phone,
+  RotateCcw,
   Store,
   User as UserIcon,
   X,
@@ -21,10 +25,17 @@ import {
   type LeadFormInput,
 } from '../utils/leadLogic';
 
+export interface ScanFeedbackBanner {
+  tone: 'success' | 'warning';
+  title: string;
+  detail?: string;
+  rawText?: string;
+}
+
 interface LeadCaptureFormProps {
   form: LeadFormInput;
   errors: Partial<Record<keyof LeadFormInput, string>>;
-  syncState: 'idle' | 'saving' | 'saved_partial' | 'confirmed';
+  syncState: 'idle' | 'saving' | 'saved_partial' | 'saved_offline' | 'confirmed';
   lastSavedTime: string | null;
   isSubmitting: boolean;
   submittedLeadId: string | null;
@@ -32,6 +43,15 @@ interface LeadCaptureFormProps {
   whatsappDirectUrl: string | null;
   showcaseImageSrc?: string | null;
   showcaseHidden?: boolean;
+  offlineDraftCount?: number;
+  scanFeedback?: ScanFeedbackBanner | null;
+  onDismissScanFeedback?: () => void;
+  onOpenCardScanner?: () => void;
+  onOpenOfflineDrafts?: () => void;
+  onResetForm?: () => void;
+  canResetForm?: boolean;
+  resetUndoNotice?: boolean;
+  onUndoReset?: () => void;
   onFieldChange: <K extends keyof LeadFormInput>(field: K, value: LeadFormInput[K]) => void;
   onSubmit: (e: React.FormEvent) => void;
   onStartNewLead: () => void;
@@ -58,12 +78,26 @@ export const LeadCaptureForm: React.FC<LeadCaptureFormProps> = ({
   submittedLeadId,
   showcaseImageSrc,
   showcaseHidden = false,
+  offlineDraftCount = 0,
+  scanFeedback = null,
+  onDismissScanFeedback,
+  onOpenCardScanner,
+  onOpenOfflineDrafts,
+  onResetForm,
+  canResetForm = false,
+  resetUndoNotice = false,
+  onUndoReset,
   onFieldChange,
   onSubmit,
   onStartNewLead,
 }) => {
   const [logoFailed, setLogoFailed] = React.useState(false);
   const [showcaseImgFailed, setShowcaseImgFailed] = React.useState(false);
+  const [showRawScanText, setShowRawScanText] = React.useState(false);
+
+  useEffect(() => {
+    setShowRawScanText(false);
+  }, [scanFeedback?.title, scanFeedback?.rawText]);
 
   const effectiveShowcaseSrc = isSafeShowcaseImageSrc(showcaseImageSrc)
     ? showcaseImageSrc
@@ -120,28 +154,47 @@ export const LeadCaptureForm: React.FC<LeadCaptureFormProps> = ({
       >
         {/* Top Company Identity Header */}
         <div className="space-y-3 pb-5 border-b border-slate-200/80">
-          <div className="flex items-center gap-3.5">
-            {!logoFailed ? (
-              <img
-                src={LOGO_SRC}
-                alt="Prestier System LLP Emblem"
-                referrerPolicy="no-referrer"
-                onError={() => setLogoFailed(true)}
-                className="h-14 w-14 rounded-xl object-cover border border-slate-200 shadow-xs shrink-0"
-              />
-            ) : (
-              <div className="h-14 w-14 rounded-xl bg-slate-900 border border-slate-200 flex items-center justify-center font-display font-bold text-white text-lg shrink-0">
-                PS
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3.5 min-w-0">
+              {!logoFailed ? (
+                <img
+                  src={LOGO_SRC}
+                  alt="Prestier System LLP Emblem"
+                  referrerPolicy="no-referrer"
+                  onError={() => setLogoFailed(true)}
+                  className="h-14 w-14 rounded-xl object-cover border border-slate-200 shadow-xs shrink-0"
+                />
+              ) : (
+                <div className="h-14 w-14 rounded-xl bg-slate-900 border border-slate-200 flex items-center justify-center font-display font-bold text-white text-lg shrink-0">
+                  PS
+                </div>
+              )}
+              <div className="min-w-0 space-y-1">
+                <p className="font-display text-sm sm:text-base font-extrabold text-sky-800 tracking-tight underline decoration-amber-500 decoration-2 underline-offset-4">
+                  Food Service Equipments
+                </p>
+                <h1 className="font-display text-xl sm:text-2xl font-bold text-slate-900 tracking-tight pt-0.5 truncate">
+                  Prestair System LLP
+                </h1>
               </div>
-            )}
-            <div className="min-w-0 space-y-1">
-              <p className="font-display text-sm sm:text-base font-extrabold text-sky-800 tracking-tight underline decoration-amber-500 decoration-2 underline-offset-4">
-                Food Service Equipments
-              </p>
-              <h1 className="font-display text-xl sm:text-2xl font-bold text-slate-900 tracking-tight pt-0.5">
-                Prestair System LLP
-              </h1>
             </div>
+
+            {onResetForm && (
+              <button
+                type="button"
+                onClick={onResetForm}
+                disabled={!canResetForm}
+                aria-label="Reset form"
+                title="Reset all filled form fields"
+                className={`mt-1 h-10 w-10 rounded-xl border inline-flex items-center justify-center shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-sky-500/30 ${
+                  canResetForm
+                    ? 'border-slate-300 bg-white hover:border-rose-300 hover:bg-rose-50 text-slate-700 hover:text-rose-700 cursor-pointer shadow-xs'
+                    : 'border-slate-200 bg-white/60 text-slate-300 cursor-not-allowed'
+                }`}
+              >
+                <RotateCcw className="h-4 w-4" />
+              </button>
+            )}
           </div>
 
           {/* Clean Unboxed Real-Time Sync State */}
@@ -160,6 +213,14 @@ export const LeadCaptureForm: React.FC<LeadCaptureFormProps> = ({
                 </span>
               </>
             )}
+            {syncState === 'saved_offline' && (
+              <>
+                <AlertCircle className="h-3.5 w-3.5 text-amber-700 shrink-0" />
+                <span className="text-amber-800 font-semibold">
+                  Saved in Offline Drafts {lastSavedTime ? `· ${lastSavedTime}` : ''}
+                </span>
+              </>
+            )}
             {syncState === 'confirmed' && (
               <>
                 <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700 shrink-0" />
@@ -173,6 +234,92 @@ export const LeadCaptureForm: React.FC<LeadCaptureFormProps> = ({
               <span>Food service &amp; bakery solutions inquiry</span>
             )}
           </div>
+
+          {resetUndoNotice && onUndoReset && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 flex items-center justify-between gap-2 text-xs text-slate-700">
+              <span className="font-medium">Form cleared.</span>
+              <button
+                type="button"
+                onClick={onUndoReset}
+                className="font-bold text-sky-800 hover:underline cursor-pointer"
+              >
+                Undo
+              </button>
+            </div>
+          )}
+
+          {/* Fast Visiting Card Camera Scanner & Offline Drafts Bar */}
+          {onOpenCardScanner && (
+            <div className="pt-2 space-y-2.5">
+              <div className="flex items-stretch gap-2">
+                <button
+                  type="button"
+                  onClick={onOpenCardScanner}
+                  className="flex-1 min-h-12 inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 hover:bg-sky-900 active:scale-[0.99] text-white text-sm font-bold px-4 py-3 transition-all cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-sky-500/40"
+                >
+                  <Camera className="h-4 w-4 shrink-0" />
+                  <span>Scan Visiting Card</span>
+                </button>
+
+                {offlineDraftCount > 0 && onOpenOfflineDrafts && (
+                  <button
+                    type="button"
+                    onClick={onOpenOfflineDrafts}
+                    aria-label={`Open ${offlineDraftCount} offline drafts`}
+                    className="min-h-12 inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs sm:text-sm font-bold px-3.5 py-2.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums"
+                  >
+                    <FolderClock className="h-4 w-4 shrink-0" />
+                    <span>Drafts ({offlineDraftCount})</span>
+                  </button>
+                )}
+              </div>
+
+              {scanFeedback && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 flex items-start justify-between gap-2.5 text-xs ${
+                    scanFeedback.tone === 'success'
+                      ? 'border-emerald-200 bg-emerald-50/90 text-emerald-900'
+                      : 'border-amber-200 bg-amber-50/90 text-amber-900'
+                  }`}
+                >
+                  <div className="space-y-1 min-w-0 flex-1">
+                    <p className="font-bold leading-snug">{scanFeedback.title}</p>
+                    {scanFeedback.detail && (
+                      <p className="text-slate-700 leading-relaxed break-words">
+                        {scanFeedback.detail}
+                      </p>
+                    )}
+                    {scanFeedback.rawText && (
+                      <div className="pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowRawScanText((v) => !v)}
+                          className="text-[11px] font-semibold text-sky-800 hover:underline cursor-pointer"
+                        >
+                          {showRawScanText ? 'Hide read text' : 'View read text'}
+                        </button>
+                        {showRawScanText && (
+                          <pre className="mt-1.5 max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-white/90 border border-slate-200 p-2 text-[11px] text-slate-800 font-mono leading-snug">
+                            {scanFeedback.rawText}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  {onDismissScanFeedback && (
+                    <button
+                      type="button"
+                      onClick={onDismissScanFeedback}
+                      aria-label="Dismiss scan message"
+                      className="text-slate-500 hover:text-slate-900 p-0.5 cursor-pointer shrink-0"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Main Customer Form (Phone Number compulsory) */}

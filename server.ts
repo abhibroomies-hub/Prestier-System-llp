@@ -23,6 +23,8 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
+import sharp from 'sharp';
+import { createWorker, PSM, type Worker as TesseractWorker } from 'tesseract.js';
 import {
   buildThirdMessageWithLinkButtons,
   buildWhatsAppConfirmationMessage,
@@ -34,13 +36,18 @@ import {
   generateLeadId,
   hasAnyLeadContent,
   LEAD_FIELD_LIMITS,
+  mergeCardScanResults,
+  normalizeCardScanResult,
   normalizeLeadRecord,
   normalizePhoneForWhatsApp,
+  parseBusinessCardText,
   PRESTAIR_REPLY_IMAGES,
   PRESTAIR_SECOND_REPLY_IMAGES,
+  resolveCardConsensus,
   sanitizeField,
   sanitizeLeadInput,
   sanitizeWhatsAppLinkButtons,
+  type CardScanPass,
   type LeadRecord,
   type LeadStatus,
   type WhatsAppLinkButton,
@@ -4686,6 +4693,512 @@ async function startServer(): Promise<void> {
       whatsappQueuedInBackground,
       whatsappConnected: waState.status === 'connected' || isRemoteCloudWorkerActive(),
     });
+  });
+
+  // ==========================================================================
+  // Free Ultra-Fast Server-Side Visiting Card OCR (sharp + tesseract.js)
+  // Zero API credits spent — works on AI Studio & Railway forever
+  // ==========================================================================
+  let ocrWorkerPromise: Promise<TesseractWorker> | null = null;
+  let ocrQueue: Promise<unknown> = Promise.resolve();
+
+  const getWarmOcrWorker = (): Promise<TesseractWorker> => {
+    if (!ocrWorkerPromise) {
+      ocrWorkerPromise = (async () => {
+        const worker = await createWorker('eng');
+        await worker.setParameters({
+          tessedit_pageseg_mode: PSM.SPARSE_TEXT,
+          user_defined_dpi: '300',
+          tessedit_do_invert: '0',
+        });
+        return worker;
+      })().catch((err) => {
+        ocrWorkerPromise = null;
+        throw err;
+      });
+    }
+    return ocrWorkerPromise;
+  };
+
+  // Pre-warm OCR worker shortly after startup so first scan feels instant
+  setTimeout(() => {
+    void getWarmOcrWorker().catch(() => {});
+  }, 1500).unref?.();
+
+  const runWithOcrLock = <T>(fn: () => Promise<T>): Promise<T> => {
+    const task = ocrQueue.then(fn, fn);
+    ocrQueue = task.then(
+      () => undefined,
+      () => undefined
+    );
+    return task;
+  };
+
+  const cardScanRateBuckets = new Map<string, { count: number; resetAt: number }>();
+  const isCardScanRateLimited = (ip: string): boolean => {
+    const now = Date.now();
+    const cur = cardScanRateBuckets.get(ip);
+    if (!cur || now > cur.resetAt) {
+      cardScanRateBuckets.set(ip, { count: 1, resetAt: now + 5 * 60_000 });
+      return false;
+    }
+    if (cur.count >= 40) return true;
+    cur.count += 1;
+    return false;
+  };
+
+  const MAX_CARD_SCAN_BYTES = 4 * 1024 * 1024;
+
+  const scoreParsedCard = (
+    card: ReturnType<typeof normalizeCardScanResult>,
+    confidence: number
+  ): { score: number; keyCount: number } => {
+    const keyCount = [
+      card.name,
+      card.designation,
+      card.phone,
+      card.companyName,
+      card.city,
+      card.emailAddress,
+    ].filter(Boolean).length;
+    const score =
+      confidence +
+      keyCount * 22 +
+      (card.phone ? 35 : 0) +
+      (card.name ? 18 : 0) +
+      (card.companyName ? 12 : 0) +
+      (card.emailAddress ? 12 : 0) +
+      (card.address ? 8 : 0);
+    return { score, keyCount };
+  };
+
+  const detectSkewAngle = async (buf: Buffer): Promise<number> => {
+    try {
+      const { data, info } = await sharp(buf)
+        .resize({ width: 320, height: 320, fit: 'inside' })
+        .grayscale()
+        .normalise()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+
+      const w = info.width;
+      const h = info.height;
+      const pts: Array<[number, number]> = [];
+      for (let y = 1; y < h - 1; y += 2) {
+        for (let x = 1; x < w - 1; x += 2) {
+          const idx = y * w + x;
+          const gx = Math.abs(data[idx + 1] - data[idx - 1]);
+          const gy = Math.abs(data[idx + w] - data[idx - w]);
+          if (gy > 30 && gy > gx * 0.75) pts.push([x, y]);
+        }
+      }
+      if (pts.length < 40) return 0;
+
+      let bestAngle = 0;
+      let bestVar = -1;
+      for (let a = -15; a <= 15; a += 1) {
+        const rad = (a * Math.PI) / 180;
+        const sin = Math.sin(rad);
+        const cos = Math.cos(rad);
+        const bins = new Int32Array(h + 120);
+        for (let i = 0; i < pts.length; i++) {
+          const ry = Math.round(-pts[i][0] * sin + pts[i][1] * cos) + 60;
+          if (ry >= 0 && ry < bins.length) bins[ry]++;
+        }
+        let sumSq = 0;
+        for (let i = 0; i < bins.length; i++) sumSq += bins[i] * bins[i];
+        if (sumSq > bestVar) {
+          bestVar = sumSq;
+          bestAngle = a;
+        }
+      }
+      return bestAngle;
+    } catch {
+      return 0;
+    }
+  };
+
+  app.post('/api/scan-card', async (req: Request, res: Response) => {
+    const clientIp =
+      String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+        .split(',')[0]
+        .trim();
+    if (isCardScanRateLimited(clientIp)) {
+      res.status(429).json({
+        error: 'Too many card scans in a short time. Please wait a moment and retry.',
+      });
+      return;
+    }
+
+    const rawDataUrl =
+      typeof req.body?.imageDataUrl === 'string' ? req.body.imageDataUrl.trim() : '';
+    const match = rawDataUrl.match(
+      /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i
+    );
+    if (!match) {
+      res.status(400).json({
+        error: 'Please provide a valid JPG, PNG, or WebP business card photo.',
+      });
+      return;
+    }
+
+    const base64Data = match[2].replace(/\s+/g, '');
+    const decodedBytes = Math.floor((base64Data.length * 3) / 4);
+    if (decodedBytes < 500) {
+      res.status(400).json({
+        error: 'Card image appears empty or corrupted. Please retake the photo.',
+      });
+      return;
+    }
+    if (decodedBytes > MAX_CARD_SCAN_BYTES) {
+      res.status(400).json({
+        error: 'Card image must be smaller than 4 MB.',
+      });
+      return;
+    }
+
+    const requestedRotation = Number(req.body?.rotation);
+    const hasExplicitRotation =
+      requestedRotation === 0 ||
+      requestedRotation === 90 ||
+      requestedRotation === 180 ||
+      requestedRotation === 270;
+
+    const startedAt = Date.now();
+    try {
+      const inputBuffer = Buffer.from(base64Data, 'base64');
+      // Respect EXIF orientation first, flatten alpha onto white, then normalize working buffer
+      const orientedBuffer = await sharp(inputBuffer)
+        .rotate()
+        .flatten({ background: { r: 255, g: 255, b: 255 } })
+        .resize({ width: 1700, height: 1700, fit: 'inside', withoutEnlargement: true })
+        .png()
+        .toBuffer();
+
+      const meta = await sharp(orientedBuffer).metadata();
+      if (!meta.width || !meta.height || meta.width < 32 || meta.height < 32) {
+        res.status(400).json({
+          error: 'Card photo is too small to read. Please take a closer photo.',
+        });
+        return;
+      }
+      const isPortrait = meta.height > meta.width * 1.05;
+      const stats = await sharp(orientedBuffer).grayscale().stats();
+      const isDarkCard = (stats.channels[0]?.mean ?? 255) < 115;
+
+      const WHITE_BG = { r: 255, g: 255, b: 255 };
+      const prepareOcrImage = async (
+        srcBuf: Buffer,
+        maxSide: number,
+        mode: 'standard' | 'clahe' | 'gamma' | 'binary' | 'invert'
+      ): Promise<Buffer> => {
+        const base = sharp(srcBuf)
+          .flatten({ background: WHITE_BG })
+          .resize({ width: maxSide, height: maxSide, fit: 'inside', withoutEnlargement: false })
+          .grayscale();
+
+        const transformed =
+          mode === 'clahe'
+            ? base
+                .clahe({ width: 48, height: 48, maxSlope: 3 })
+                .normalise()
+                .sharpen({ sigma: 1.4 })
+            : mode === 'gamma'
+              ? base
+                  .gamma(1.65)
+                  .normalise()
+                  .linear(1.32, -26)
+                  .sharpen({ sigma: 1.6 })
+              : mode === 'binary'
+                ? base
+                    .normalise()
+                    .threshold(148, { grayscale: true })
+                : mode === 'invert'
+                  ? base
+                      .negate({ alpha: false })
+                      .normalise()
+                      .sharpen({ sigma: 1.3 })
+                  : base
+                      .normalise()
+                      .linear(1.22, -18)
+                      .sharpen({ sigma: 1.3 });
+
+        // Quiet white border AFTER all contrast/invert ops prevents Leptonica
+        // boxClipToRectangle / pixScanForForeground errors and improves edge text OCR.
+        return transformed
+          .extend({ top: 40, bottom: 40, left: 40, right: 40, background: WHITE_BG })
+          .withMetadata({ density: 300 })
+          .png()
+          .toBuffer();
+      };
+
+      // Smart orientation order:
+      // - Portrait photo of a landscape visiting card -> try 90° & 270° first!
+      // - Landscape photo -> try 0° first!
+      const angleOrder: number[] = hasExplicitRotation
+        ? [requestedRotation]
+        : isPortrait
+          ? [90, 270, 0, 180]
+          : [0, 90, 270, 180];
+
+      const primaryMode: 'standard' | 'invert' = isDarkCard ? 'invert' : 'standard';
+
+      const bestResult = await runWithOcrLock(async () => {
+        const worker = await getWarmOcrWorker();
+        await worker.setParameters({
+          tessedit_pageseg_mode: PSM.SPARSE_TEXT,
+          user_defined_dpi: '300',
+          tessedit_do_invert: '0',
+        });
+
+        let best: {
+          card: ReturnType<typeof normalizeCardScanResult>;
+          confidence: number;
+          score: number;
+          keyCount: number;
+          angle: number;
+          rawText: string;
+        } | null = null;
+        const anglePasses = new Map<number, CardScanPass[]>();
+
+        for (const angle of angleOrder) {
+          // Step 1: Rotate to candidate cardinal angle
+          const rotBuf =
+            angle === 0
+              ? orientedBuffer
+              : await sharp(orientedBuffer).rotate(angle).png().toBuffer();
+
+          // Step 2: Fast micro-deskew (-15°..+15°, ~30ms!) so tilted hand-held cards become razor flat
+          const skew = await detectSkewAngle(rotBuf);
+          const deskewedBuf =
+            Math.abs(skew) >= 2
+              ? await sharp(rotBuf)
+                  .rotate(-skew, { background: WHITE_BG })
+                  .png()
+                  .toBuffer()
+              : rotBuf;
+
+          const prep = await prepareOcrImage(deskewedBuf, 1600, primaryMode);
+
+          const ocr = await worker.recognize(prep);
+          const rawText = ocr.data.text || '';
+          const confidence = Number.isFinite(ocr.data.confidence)
+            ? Math.round(ocr.data.confidence)
+            : 0;
+          const card = parseBusinessCardText(rawText, confidence);
+          const { score, keyCount } = scoreParsedCard(card, confidence);
+
+          const list = anglePasses.get(angle) || [];
+          list.push({ card, confidence, rawText });
+          anglePasses.set(angle, list);
+
+          if (!best || score > best.score) {
+            best = { card, confidence, score, keyCount, angle, rawText };
+          }
+
+          // Early exit cardinal-angle scan once we have a solid upright orientation
+          if (keyCount >= 4 && confidence >= 65) {
+            break;
+          }
+          if (hasExplicitRotation) {
+            break;
+          }
+        }
+
+        // Deep Brain multi-pass consensus on the winning straightened angle:
+        // reads multi-column layouts, stylized fonts, faint emails, glossy cards,
+        // and two-tone dark bottom strips (white text on dark footer!).
+        if (best) {
+          const passes: CardScanPass[] = [...(anglePasses.get(best.angle) || [])];
+          let currentConsensus = resolveCardConsensus(passes);
+          let hasAllCoreFields = Boolean(
+            currentConsensus.name &&
+              currentConsensus.designation &&
+              currentConsensus.phone &&
+              currentConsensus.companyName &&
+              currentConsensus.city &&
+              currentConsensus.emailAddress
+          );
+
+          if (!hasAllCoreFields || best.confidence < 78) {
+            const rotBuf =
+              best.angle === 0
+                ? orientedBuffer
+                : await sharp(orientedBuffer).rotate(best.angle).png().toBuffer();
+            const skew = await detectSkewAngle(rotBuf);
+            const deskewedBuf =
+              Math.abs(skew) >= 2
+                ? await sharp(rotBuf)
+                    .rotate(-skew, { background: WHITE_BG })
+                    .png()
+                    .toBuffer()
+                : rotBuf;
+
+            const secondaryPlan: ReadonlyArray<{
+              psm: PSM;
+              mode: 'standard' | 'clahe' | 'gamma' | 'binary' | 'invert';
+              size: number;
+            }> = [
+              { psm: PSM.AUTO, mode: 'clahe', size: 1850 },
+              { psm: PSM.SINGLE_BLOCK, mode: 'gamma', size: 1950 },
+              { psm: PSM.AUTO, mode: 'binary', size: 1850 },
+              { psm: PSM.AUTO, mode: 'invert', size: 1750 },
+            ];
+
+            let extraRawText = '';
+            for (const step of secondaryPlan) {
+              // Skip invert if we already have all key contact fields AND card isn't dark
+              if (
+                step.mode === 'invert' &&
+                !isDarkCard &&
+                currentConsensus.emailAddress &&
+                currentConsensus.phone &&
+                currentConsensus.name &&
+                currentConsensus.address
+              ) {
+                continue;
+              }
+              await worker.setParameters({
+                tessedit_pageseg_mode: step.psm,
+                user_defined_dpi: '300',
+                tessedit_do_invert: '0',
+                preserve_interword_spaces: '1',
+              });
+
+              const prep = await prepareOcrImage(deskewedBuf, step.size, step.mode);
+              const ocr = await worker.recognize(prep);
+              const rawText = ocr.data.text || '';
+              const confidence = Number.isFinite(ocr.data.confidence)
+                ? Math.round(ocr.data.confidence)
+                : 0;
+              const parsed = parseBusinessCardText(rawText, confidence);
+              passes.push({ card: parsed, confidence, rawText });
+              currentConsensus = resolveCardConsensus(passes);
+
+              if (rawText.trim().length > best.rawText.trim().length) {
+                best.rawText = rawText;
+              } else if (
+                step.mode === 'invert' &&
+                rawText.trim().length >= 12 &&
+                (parsed.emailAddress || parsed.phone)
+              ) {
+                extraRawText = rawText.trim();
+              }
+              best.confidence = Math.max(best.confidence, confidence);
+
+              hasAllCoreFields = Boolean(
+                currentConsensus.name &&
+                  currentConsensus.designation &&
+                  currentConsensus.phone &&
+                  currentConsensus.companyName &&
+                  currentConsensus.city &&
+                  currentConsensus.emailAddress
+              );
+              if (hasAllCoreFields && passes.length >= 3) {
+                break;
+              }
+            }
+
+            // Two-tone dark-footer rescue: if email/phone still missing on a light card,
+            // check whether the bottom half is dark and invert just that strip!
+            if (
+              !isDarkCard &&
+              (!currentConsensus.emailAddress || !currentConsensus.phone || !currentConsensus.address)
+            ) {
+              try {
+                const dMeta = await sharp(deskewedBuf).metadata();
+                if (dMeta.width && dMeta.height && dMeta.height >= 120) {
+                  const stripTop = Math.floor(dMeta.height * 0.52);
+                  const stripHeight = dMeta.height - stripTop;
+                  const bottomStrip = await sharp(deskewedBuf)
+                    .extract({ left: 0, top: stripTop, width: dMeta.width, height: stripHeight })
+                    .png()
+                    .toBuffer();
+                  const stripStats = await sharp(bottomStrip).grayscale().stats();
+                  if ((stripStats.channels[0]?.mean ?? 255) < 135) {
+                    await worker.setParameters({
+                      tessedit_pageseg_mode: PSM.AUTO,
+                      user_defined_dpi: '300',
+                      tessedit_do_invert: '0',
+                      preserve_interword_spaces: '1',
+                    });
+                    const invPrep = await prepareOcrImage(bottomStrip, 1850, 'invert');
+                    const invOcr = await worker.recognize(invPrep);
+                    const invText = invOcr.data.text || '';
+                    const invConf = Number.isFinite(invOcr.data.confidence)
+                      ? Math.round(invOcr.data.confidence)
+                      : 0;
+                    const invParsed = parseBusinessCardText(invText, invConf);
+                    passes.push({ card: invParsed, confidence: invConf, rawText: invText });
+                    currentConsensus = resolveCardConsensus(passes);
+                    best.confidence = Math.max(best.confidence, invConf);
+                    if (invText.trim().length >= 8) {
+                      extraRawText = invText.trim();
+                    }
+                  }
+                }
+              } catch {
+                // Keep existing consensus safely
+              }
+            }
+
+            if (extraRawText && !best.rawText.includes(extraRawText.slice(0, 20))) {
+              best.rawText = `${best.rawText.trim()}\n\n${extraRawText}`;
+            }
+
+            const finalScore = scoreParsedCard(currentConsensus, best.confidence);
+            best = {
+              card: currentConsensus,
+              confidence: best.confidence,
+              score: finalScore.score,
+              keyCount: finalScore.keyCount,
+              angle: best.angle,
+              rawText: best.rawText,
+            };
+
+            await worker.setParameters({
+              tessedit_pageseg_mode: PSM.SPARSE_TEXT,
+              user_defined_dpi: '300',
+              tessedit_do_invert: '0',
+              preserve_interword_spaces: '0',
+            });
+          } else {
+            const finalScore = scoreParsedCard(currentConsensus, best.confidence);
+            best = {
+              ...best,
+              card: currentConsensus,
+              score: finalScore.score,
+              keyCount: finalScore.keyCount,
+            };
+          }
+        }
+
+        return best;
+      });
+
+      if (!bestResult || bestResult.keyCount === 0) {
+        res.status(422).json({
+          error:
+            'Card text unclear — move closer in bright light so the card fills the box, then tap Retry Scan or Rotate 90°.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        card: bestResult.card,
+        rawText: bestResult.rawText.replace(/\r/g, '').trim().slice(0, 1200),
+        engine: 'local_ocr',
+        confidenceScore: bestResult.confidence,
+        rotatedBy: bestResult.angle,
+        durationMs: Date.now() - startedAt,
+      });
+    } catch {
+      res.status(502).json({
+        error:
+          'Could not read card right now. Your photo is safely saved in Offline Drafts.',
+      });
+    }
   });
 
   // Admin Edit Lead (syncs immediately to RTDB + Google Sheet in IST)
